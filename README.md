@@ -3,7 +3,7 @@
 # KAV2
 
 基于 Flutter 的 sing-box 图形用户界面
-基于 karing / v2ray 代理软件二次开发
+在 karing / v2ray 代理软件基础上进行二次开发
 
 - 兼容 Clash、V2ray / V2fly、Sing-box、Shadowsocks、Sub、GitHub 订阅
 - 完全支持 Clash 配置，部分支持 Clash.Meta 配置
