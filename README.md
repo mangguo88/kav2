@@ -1,8 +1,9 @@
 <p align="center"><img src="./README_assets/img/kav2-logo.png" width="420" alt="KA-V2"></p>
 
-# KA-V2
+# KAV2
 
-基于 Flutter 的 sing-box 图形用户界面，基于 karing / v2ray 代理软件二次开发。
+基于 Flutter 的 sing-box 图形用户界面
+基于 karing / v2ray 代理软件二次开发
 
 - 兼容 Clash、V2ray / V2fly、Sing-box、Shadowsocks、Sub、GitHub 订阅
 - 完全支持 Clash 配置，部分支持 Clash.Meta 配置
@@ -10,8 +11,8 @@
 - 支持创建多种协议节点：VMess、VLESS、Shadowsocks、SOCKS、HTTP、Trojan、Hysteria2、TUIC、WireGuard、Anytls、Naive
 - 支持创建节点功能
 - 支持对节点进行编辑功能
-- 策略组、链式代理、自动选择（最低延迟 / 故障转移）
-- 导入链接识别：kav2://、clash://、sing-box:// 一键导入链接默认全开
+- 策略组、链式代理
+- 导入链接识别：kav2://、clash://、sing-box:// 
 - 支持Windows / Android 双平台
 
 ## 界面与使用说明
@@ -20,7 +21,13 @@
 
 ![首页节点面板](./README_assets/img/kav2-home-table.png)
 
-节点面板表格列出数列、类型、别名、地址、端口、协议、TLS、分组和延迟。双击节点启动服务；点表头绿色测速表图标测当前组延迟；金色箭头按延迟排序。右侧信息栏看连接时长和流量。
+- 节点面板表格列出数列、类型、别名、地址、端口、协议、TLS、分组和延迟。
+- 双击节点启动服务
+- 点表头绿色测速表图标测当前组延迟
+- 金色箭头按延迟排序
+- 右侧信息栏看连接时长和流量
+- 按住节点协议栏可拖动节点排序
+- 按住分组栏可拖动分组排序
 
 ### 首页节点面板（九宫格）
 
