@@ -1,0 +1,166 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:kav2/screens/theme_data_dark.dart';
+import 'package:kav2/screens/theme_data_light.dart';
+import 'package:kav2/screens/theme_define.dart';
+
+class Themes with ChangeNotifier {
+  String _theme = '';
+  void setTheme(String theme, bool notify) {
+    if (_theme == theme) {
+      return;
+    }
+    switch (theme) {
+      case ThemeDefine.kThemeSystem:
+      case ThemeDefine.kThemeLight:
+      case ThemeDefine.kThemeDark:
+      case ThemeDefine.kThemeDarkTeal:
+      case ThemeDefine.kThemeDarkGreen:
+      case ThemeDefine.kThemeDarkBlue:
+        _theme = theme;
+      default:
+        return;
+    }
+    if (!notify) {
+      return;
+    }
+
+    notifyListeners();
+  }
+
+  String theme() {
+    return _theme;
+  }
+
+  ThemeData getTheme(BuildContext context) {
+    var brightness = MediaQuery.platformBrightnessOf(context);
+    switch (_theme) {
+      case ThemeDefine.kThemeLight:
+        return ThemeDataLight.theme(context);
+      case ThemeDefine.kThemeDark:
+        return ThemeDataDark.theme(context);
+      case ThemeDefine.kThemeDarkTeal:
+        return ThemeDataDark.themeTeal(context);
+      case ThemeDefine.kThemeDarkGreen:
+        return ThemeDataDark.themeGreen(context);
+      case ThemeDefine.kThemeDarkBlue:
+        return ThemeDataDark.themeBlue(context);
+    }
+    //ThemeDefine.kThemeSystem:
+    return brightness == Brightness.dark
+        ? ThemeDataDark.theme(context)
+        : ThemeDataLight.theme(context);
+  }
+
+  Color? getThemeColor(BuildContext context) {
+    var brightness = MediaQuery.platformBrightnessOf(context);
+    switch (_theme) {
+      case ThemeDefine.kThemeLight:
+        return ThemeDataLight.mainBgColor;
+      case ThemeDefine.kThemeDark:
+      case ThemeDefine.kThemeDarkTeal:
+      case ThemeDefine.kThemeDarkGreen:
+        return ThemeDataDark.mainBgColor;
+      case ThemeDefine.kThemeDarkBlue:
+        return const Color(0xFF0B1220);
+    }
+    // ThemeDefine.kThemeSystem:
+    return brightness == Brightness.dark
+        ? ThemeDataDark.mainBgColor
+        : ThemeDataLight.mainBgColor;
+  }
+
+  Color getThemeInvertColor(BuildContext context) {
+    var brightness = MediaQuery.platformBrightnessOf(context);
+    switch (_theme) {
+      case ThemeDefine.kThemeLight:
+        return ThemeDataDark.mainBgColor;
+      case ThemeDefine.kThemeDark:
+      case ThemeDefine.kThemeDarkTeal:
+      case ThemeDefine.kThemeDarkGreen:
+      case ThemeDefine.kThemeDarkBlue:
+        return ThemeDataLight.mainBgColor;
+    }
+    // ThemeDefine.kThemeSystem:
+    return brightness == Brightness.dark
+        ? ThemeDataLight.mainBgColor
+        : ThemeDataDark.mainBgColor;
+  }
+
+  ThemeMode themeMode() {
+    switch (_theme) {
+      case ThemeDefine.kThemeSystem:
+        return ThemeMode.system;
+      case ThemeDefine.kThemeLight:
+        return ThemeMode.light;
+      case ThemeDefine.kThemeDark:
+      case ThemeDefine.kThemeDarkTeal:
+      case ThemeDefine.kThemeDarkGreen:
+      case ThemeDefine.kThemeDarkBlue:
+        return ThemeMode.dark;
+    }
+    return ThemeMode.light;
+  }
+
+  ThemeData themeData(BuildContext context) {
+    var brightness = MediaQuery.platformBrightnessOf(context);
+    switch (_theme) {
+      case ThemeDefine.kThemeSystem:
+        return brightness == Brightness.dark
+            ? ThemeDataDark.theme(context)
+            : ThemeDataLight.theme(context);
+      case ThemeDefine.kThemeLight:
+        return ThemeDataLight.theme(context);
+      case ThemeDefine.kThemeDark:
+        return ThemeDataDark.theme(context);
+      case ThemeDefine.kThemeDarkTeal:
+        return ThemeDataDark.themeTeal(context);
+      case ThemeDefine.kThemeDarkGreen:
+        return ThemeDataDark.themeGreen(context);
+      case ThemeDefine.kThemeDarkBlue:
+        return ThemeDataDark.themeBlue(context);
+    }
+    return ThemeDataLight.theme(context);
+  }
+
+  Brightness? getStatusBarBrightness(BuildContext context) {
+    if (Platform.isIOS) {
+      var brightness = MediaQuery.platformBrightnessOf(context);
+      switch (_theme) {
+        case ThemeDefine.kThemeSystem:
+          return brightness == Brightness.dark
+              ? Brightness.dark
+              : Brightness.light;
+        case ThemeDefine.kThemeLight:
+          return Brightness.light;
+        case ThemeDefine.kThemeDark:
+        case ThemeDefine.kThemeDarkTeal:
+        case ThemeDefine.kThemeDarkGreen:
+        case ThemeDefine.kThemeDarkBlue:
+          return Brightness.dark;
+      }
+    }
+    return null;
+  }
+
+  Brightness? getStatusBarIconBrightness(BuildContext context) {
+    if (Platform.isAndroid) {
+      var brightness = MediaQuery.platformBrightnessOf(context);
+      switch (_theme) {
+        case ThemeDefine.kThemeSystem:
+          return brightness == Brightness.dark
+              ? Brightness.light
+              : Brightness.dark;
+        case ThemeDefine.kThemeLight:
+          return Brightness.dark;
+        case ThemeDefine.kThemeDark:
+        case ThemeDefine.kThemeDarkTeal:
+        case ThemeDefine.kThemeDarkGreen:
+        case ThemeDefine.kThemeDarkBlue:
+          return Brightness.light;
+      }
+    }
+    return null;
+  }
+}

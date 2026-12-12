@@ -1,0 +1,4074 @@
+// ignore_for_file: prefer_interpolation_to_compose_strings, use_build_context_synchronously, empty_catches, unused_catch_stack
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:ui';
+
+import 'package:after_layout/after_layout.dart';
+import 'package:fast_cached_network_image/fast_cached_network_image.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_inapp_notifications/flutter_inapp_notifications.dart';
+import 'package:hotkey_manager/hotkey_manager.dart';
+import 'package:kav2/app/local_services/vpn_service.dart';
+import 'package:kav2/app/modules/auto_update_manager.dart';
+import 'package:kav2/app/modules/biz.dart';
+import 'package:kav2/app/modules/board_provider_manager.dart';
+import 'package:kav2/app/modules/board_provider_notice_manager.dart';
+import 'package:kav2/app/modules/notice_manager.dart';
+import 'package:kav2/app/modules/proxy_cluster.dart';
+import 'package:kav2/app/modules/server_manager.dart';
+import 'package:kav2/app/modules/setting_manager.dart';
+import 'package:kav2/app/modules/zashboard.dart';
+import 'package:kav2/app/runtime/return_result.dart';
+import 'package:kav2/app/utils/accessibility_utils.dart';
+import 'package:kav2/app/utils/app_lifecycle_state_notify.dart';
+import 'package:kav2/app/utils/app_scheme_actions.dart';
+import 'package:kav2/app/utils/app_utils.dart';
+import 'package:kav2/app/utils/clash_api.dart';
+import 'package:kav2/app/utils/diversion_custom_utils.dart';
+import 'package:kav2/app/utils/emoji_utils.dart';
+import 'package:kav2/app/utils/error_reporter_utils.dart';
+import 'package:kav2/app/utils/file_utils.dart';
+import 'package:kav2/app/utils/http_utils.dart';
+import 'package:kav2/app/utils/local_notifications_utils.dart';
+import 'package:kav2/app/utils/local_storage.dart';
+import 'package:kav2/app/utils/log.dart';
+import 'package:kav2/app/utils/main_channel_utils.dart';
+import 'package:kav2/app/utils/move_to_background_utils.dart';
+import 'package:kav2/app/utils/network_utils.dart';
+import 'package:kav2/app/utils/path_utils.dart';
+import 'package:kav2/app/utils/platform_utils.dart';
+import 'package:kav2/app/utils/proxy_conf_utils.dart';
+import 'package:kav2/app/utils/singbox_config_builder.dart';
+import 'package:kav2/app/utils/stacktrace_utils.dart';
+import 'package:kav2/app/utils/system_scheme_utils.dart';
+import 'package:kav2/app/utils/url_launcher_utils.dart';
+import 'package:kav2/app/utils/vpn_action_handler.dart';
+import 'package:kav2/i18n/strings.g.dart';
+import 'package:kav2/screens/add_profile_by_link_or_content_screen.dart';
+import 'package:kav2/screens/add_profile_by_scan_qrcode_screen.dart';
+import 'package:kav2/screens/brand_icon.dart';
+import 'package:kav2/screens/common_dialog.dart';
+import 'package:kav2/screens/dialog_utils.dart';
+import 'package:kav2/screens/diversion_rules_screen.dart';
+import 'package:kav2/screens/group_helper.dart';
+import 'package:kav2/screens/home_screen_widgets.dart';
+import 'package:kav2/screens/language_settings_screen.dart';
+import 'package:kav2/screens/local_image_provider.dart';
+import 'package:kav2/screens/my_profiles_screen.dart';
+import 'package:kav2/screens/net_check_screen.dart';
+import 'package:kav2/screens/net_connections_screen.dart';
+import 'package:kav2/screens/perapp_android_screen.dart';
+import 'package:kav2/screens/region_settings_screen.dart';
+import 'package:kav2/screens/richtext_viewer.screen.dart';
+import 'package:kav2/screens/scheme_handler.dart';
+import 'package:kav2/screens/server_select_screen.dart';
+import 'package:kav2/screens/settings_screen.dart';
+import 'package:kav2/screens/theme_define.dart';
+import 'package:kav2/screens/themes.dart';
+import 'package:kav2/screens/webview_helper.dart';
+import 'package:kav2/screens/widgets/framework.dart';
+import 'package:kav2/screens/widgets/num.dart';
+import 'package:kav2/screens/widgets/rotation.dart';
+import 'package:kav2/screens/widgets/sheet.dart';
+import 'package:path/path.dart' as path;
+import 'package:permission_handler/permission_handler.dart';
+import 'package:protocol_handler/protocol_handler.dart';
+import 'package:provider/provider.dart';
+import 'package:quick_actions/quick_actions.dart';
+import 'package:tuple/tuple.dart';
+import 'package:vpn_service/state.dart';
+import 'package:vpn_service/vpn_service.dart';
+import 'package:window_manager/window_manager.dart';
+
+class HomeScreen extends LasyRenderingStatefulWidget {
+  static RouteSettings routeSettings() {
+    return const RouteSettings(name: "/");
+  }
+
+  final String launchUrl; // await protocolHandler.getInitialUrl();
+  const HomeScreen({super.key, required this.launchUrl});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends LasyRenderingState<HomeScreen>
+    with WidgetsBindingObserver, ProtocolListener, AfterLayoutMixin {
+  String? _invalidBackgroundImageUrl;
+
+  // karing-v2：右侧栏显示开关（宽屏默认打开），关闭后顶栏按钮可重新打开。
+  bool _showRightPanel = true;
+  int _rightTabIndex = 0;
+
+  // karing-v2：顶栏中间控件横向滚动的控制器（aa 2026-12-08：窗口窄时
+  // 后面的图标要能滑动查看）。给 Scrollbar 和 SingleChildScrollView
+  // 共用，滑块常显、可按住拖动。
+  final ScrollController _topBarScrollController = ScrollController();
+
+  static const String userAgreementAgreedIdKey = 'userAgreementAgreedKey';
+
+  final FocusNode _focusNodeSwitch = FocusNode(debugLabel: "switch");
+
+  final FocusNode _focusNodeRuntimeInfo = FocusNode(
+    debugLabel: "scroll.${RunTimeInfoCard.id()}",
+  );
+  final FocusNode _focusNodeMemoryInfo = FocusNode(
+    debugLabel: "scroll.${MemoryInfoCard.id()}",
+  );
+  final FocusNode _focusNodeConnectionsInfo = FocusNode(
+    debugLabel: "scroll.${ConnectionsInfoCard.id()}",
+  );
+
+  final FocusNode _focusNodeOutletIpByCurrentSelectedInfo = FocusNode(
+    debugLabel: "scroll.${OutletIpByCurrentSelectedInfoCard.id()}",
+  );
+  // final FocusNode _focusNodeOutletIpByDirectInfo =
+  //    FocusNode(debugLabel: "scroll.${OutletIpByDirectInfoCard.id()}");
+
+  final FocusNode _focusNodeTrafficTotalInfo = FocusNode(
+    debugLabel: "scroll.${TrafficTotalInfoCard.id()}",
+  );
+  final FocusNode _focusNodeTrafficProxyInfo = FocusNode(
+    debugLabel: "scroll.${TrafficProxyInfoCard.id()}",
+  );
+  final FocusNode _focusNodeTrafficSpeedInfo = FocusNode(
+    debugLabel: "scroll.${TrafficSpeedInfoCard.id()}",
+  );
+  final FocusNode _focusNodeProfileSubTraffic = FocusNode(
+    debugLabel: "scroll.${ProfileSubTrafficInfoCard.id()}",
+  );
+  final FocusNode _focusNodeOutboundMode = FocusNode(
+    debugLabel: "scroll.${OutboundModeCard.id()}",
+  );
+  final FocusNode _focusNodeTun = FocusNode(
+    debugLabel: "scroll.${TunCard.id()}",
+  );
+  final FocusNode _focusNodeTunRouteExclusion = FocusNode(
+    debugLabel: "scroll.${TunRouteExclusionCard.id()}",
+  );
+  final FocusNode _focusNodeSystemProxy = FocusNode(
+    debugLabel: "scroll.${SystemProxyCard.id()}",
+  );
+  final FocusNode _focusNodeSystemProxyBypass = FocusNode(
+    debugLabel: "scroll.${SystemProxyBypassCard.id()}",
+  );
+  final FocusNode _focusNodeMyProfiles = FocusNode(
+    debugLabel: "scroll.${MyProfilesCard.id()}",
+  );
+  final FocusNode _focusNodeAddProfile = FocusNode(
+    debugLabel: "scroll.${AddProfileCard.id()}",
+  );
+  final FocusNode _focusNodePerApp = FocusNode(
+    debugLabel: "scroll.${PerAppCard.id()}",
+  );
+  final FocusNode _focusNodeDns = FocusNode(
+    debugLabel: "scroll.${DNSCard.id()}",
+  );
+  final FocusNode _focusNodeDiversion = FocusNode(
+    debugLabel: "scroll.${DiversionCard.id()}",
+  );
+  final FocusNode _focusNodeDiversionRules = FocusNode(
+    debugLabel: "scroll.${DiversionRulesCard.id()}",
+  );
+  final FocusNode _focusNodeNetCheck = FocusNode(
+    debugLabel: "scroll.${NetcheckCard.id()}",
+  );
+  final FocusNode _focusNodeSpeedTest = FocusNode(
+    debugLabel: "scroll.${SpeedTestCard.id()}",
+  );
+  final FocusNode _focusNodeMyLink = FocusNode(
+    debugLabel: "scroll.${MyLinkCard.id()}",
+  );
+  final FocusNode _focusNodeAppleTv = FocusNode(
+    debugLabel: "scroll.${AppleTVCard.id()}",
+  );
+  final FocusNode _focusNodeHtmlBoard = FocusNode(
+    debugLabel: "scroll.${HtmlBoardCard.id()}",
+  );
+  final FocusNode _focusNodeNetshare = FocusNode(
+    debugLabel: "scroll.${NetShareCard.id()}",
+  );
+  final FocusNode _focusNodeStatistics = FocusNode(
+    debugLabel: "scroll.${StatisticsAndAnalysisCard.id()}",
+  );
+  final FocusNode _focusNodeBackupAndSync = FocusNode(
+    debugLabel: "scroll.${BackupAndSyncCard.id()}",
+  );
+
+  final _scrollController = ScrollController();
+  bool _agreementApproved = false;
+
+  late HomeWidgetOptions _widgetOptions;
+
+  bool _working = false;
+  FlutterVpnServiceState _state = FlutterVpnServiceState.disconnected;
+
+  // karing-v2：底部栏流量跑动（aa 2026-12-09：节点正常时在底部栏
+  // 一行显示 proxy/direct 跑动速度，节点不正常（延迟 -1）时不显示）。
+  // Clash API 只给总速度、不给 direct 速度，这里用总量差分算：
+  // direct 速度 = direct 总量 1 秒增量，proxy 速度 = 总量增量 - direct
+  // 增量。_updateConnections 每秒跑一次，增量就是每秒速度。
+  num _prevUpTotal = -1;
+  num _prevDownTotal = -1;
+  num _prevUpDirect = -1;
+  num _prevDownDirect = -1;
+  final ValueNotifier<String> _statusTrafficNotifier =
+      ValueNotifier<String>("");
+
+  Timer? _timerStateChecker;
+  Timer? _timerConnectToCore;
+  Timer? _timerCurrentUrltest;
+  // karing-v2：定时测速定时器（manual 时不建；hourly/daily 按间隔跑）。
+  Timer? _timerSpeedTest;
+  CurrentServerForUrltest _currentServerForUrltest = CurrentServerForUrltest();
+
+  ProxyConfig _currentServer = ProxyConfig();
+
+  // karing-v2：表格当前显示的分组。空表示跟随当前节点所在分组；
+  // 点分组胶囊后固定显示该分组，只改表格显示，不改当前节点/订阅。
+  String _tableGroupId = "";
+
+  // karing-v2：节点表格的 GlobalKey（顶栏/状态栏调测延迟用）。
+  final _tableKey = GlobalKey<ServerTableCardState>();
+  // karing-v2：九宫格视图开关（顶栏切换，存设置里下次还用）。
+  bool _isGridView = false;
+
+  bool _onInitAllFinished = false;
+  String _initUrl = "";
+  QuickActions? _quickActions;
+  bool _quickActionWorking = false;
+  @override
+  void initState() {
+    super.initState();
+    _isGridView = SettingManager.getConfig().ui.serverTableGridView;
+
+    WidgetsBinding.instance.addObserver(this);
+
+    protocolHandler.addListener(this);
+    Biz.onEventSingletonInstance = (String url) {
+      Log.w("onEventSingletonInstance: $url");
+      if (!mounted) {
+        return;
+      }
+      SchemeHandler.handle(context, url);
+    };
+    _initUrl = widget.launchUrl;
+
+    _widgetOptions = HomeWidgetOptions(
+      runtimeInfo: HomeWidgetCard1Options(() {}, null, _focusNodeRuntimeInfo),
+      memoryInfo: HomeWidgetCard1Options(() {}, null, _focusNodeMemoryInfo),
+      connectionsInfo: HomeWidgetCard1Options(
+        onConnectionsInfoPressed,
+        onConnectionsInfoLongPress,
+        _focusNodeConnectionsInfo,
+      ),
+      outletIpByCurrentSelectedInfo: HomeWidgetCard1Options(
+        () {
+          onTapOutletIp(context);
+        },
+        null,
+        _focusNodeOutletIpByCurrentSelectedInfo,
+      ),
+      /*outletIpByDirectInfo: HomeWidgetCard1Options(
+        () {},
+        null,
+        _focusNodeOutletIpByDirectInfo,
+      ),*/
+      trafficTotalInfo: HomeWidgetCard2Options(
+        () {},
+        null,
+        _focusNodeTrafficTotalInfo,
+      ),
+      trafficProxyInfo: HomeWidgetCard2Options(
+        () {},
+        null,
+        _focusNodeTrafficProxyInfo,
+      ),
+      trafficSpeedInfo: HomeWidgetCard2Options(
+        () {},
+        null,
+        _focusNodeTrafficSpeedInfo,
+      ),
+      profileSubTraffic: HomeWidgetProfileSubTrafficOptions(
+        _focusNodeProfileSubTraffic,
+      ),
+      outboundMode: HomeWidgetOutboundModeOptions(
+        onOutboundModeChanged,
+        _focusNodeOutboundMode,
+      ),
+      tun: HomeWidgetSwitchOptions(onTunChanged, () async {
+        await checkAndReload("tun");
+        setState(() {});
+      }, _focusNodeTun),
+      tunRouteExclusion: HomeWidgetSwitchOptions(
+        onTunRouteExclusionChanged,
+        () {},
+        _focusNodeTunRouteExclusion,
+      ),
+      systemProxy: HomeWidgetSwitchOptions(
+        (value) {},
+        onSystemProxyPressed,
+        _focusNodeSystemProxy,
+      ),
+      systemProxyBypass: HomeWidgetSwitchOptions(
+        (value) {},
+        () {},
+        _focusNodeSystemProxyBypass,
+      ),
+      myProfiles: HomeWidgetCard0Options(
+        onTapMyProfiles,
+        null,
+        _focusNodeMyProfiles,
+      ),
+      addProfile: HomeWidgetCard0Options(
+        onTapAddProfile,
+        null,
+        _focusNodeAddProfile,
+      ),
+      perapp: HomeWidgetCard0Options(onTapPerApp, null, _focusNodePerApp),
+      dns: HomeWidgetCard0Options(onTapDNS, null, _focusNodeDns),
+      diversion: HomeWidgetCard0Options(
+        onTapDiversion,
+        null,
+        _focusNodeDiversion,
+      ),
+      diversionRules: HomeWidgetCard0Options(
+        onTapDiversionRules,
+        null,
+        _focusNodeDiversionRules,
+      ),
+      netCheck: HomeWidgetCard0Options(onTapNetCheck, null, _focusNodeNetCheck),
+      speedtest: HomeWidgetCard0Options(
+        onTapSpeedTest,
+        null,
+        _focusNodeSpeedTest,
+      ),
+      myLink: HomeWidgetCard0Options(onTapLink, null, _focusNodeMyLink),
+      appleTv: HomeWidgetCard0Options(onTapAppleTV, null, _focusNodeAppleTv),
+      htmlBoard: HomeWidgetCard0Options(
+        onTapHtmlBoard,
+        null,
+        _focusNodeHtmlBoard,
+      ),
+      netshare: HomeWidgetCard0Options(onTapNetShare, null, _focusNodeNetshare),
+      statistics: HomeWidgetCard0Options(
+        onTapStatistics,
+        null,
+        _focusNodeStatistics,
+      ),
+      backupAndSync: HomeWidgetCard0Options(
+        onTapBackupAndSync,
+        null,
+        _focusNodeBackupAndSync,
+      ),
+    );
+
+    resetWidgetNotifier();
+    _init();
+    LocalNotifications.init();
+  }
+
+  @override
+  FutureOr<void> afterFirstLayout(BuildContext context) async {
+    await AppLifecycleStateNofity.updateState();
+    Biz.initHomeFinish();
+
+    ErrorReporterUtils.register(() {
+      if (!mounted) {
+        return;
+      }
+      final tcontext = Translations.of(context);
+      DialogUtils.showAlertDialog(
+        context,
+        tcontext.meta.deviceNoSpace,
+        showCopy: true,
+        showFAQ: true,
+        withVersion: true,
+      );
+    });
+
+    Future.delayed(const Duration(seconds: 0), () async {
+      showAgreement();
+    });
+
+    Future.delayed(const Duration(seconds: 0), () async {
+      if (Platform.isMacOS) {
+        await hotKeyManager.unregisterAll();
+        HotKey hotKey = HotKey(
+          key: PhysicalKeyboardKey.keyW,
+          modifiers: [HotKeyModifier.meta],
+          scope: HotKeyScope.inapp,
+        );
+        await hotKeyManager.register(
+          hotKey,
+          keyDownHandler: (hotKey) {
+            windowManager.hide();
+          },
+        );
+      }
+    });
+    var setting = SettingManager.getConfig();
+    if (setting.ui.tvMode) {
+      _focusNodeSwitch.requestFocus();
+    }
+  }
+
+  void resetWidgetNotifier() {
+    _widgetOptions.runtimeInfo!.notifier.value = "0:00:00";
+    _widgetOptions.memoryInfo!.notifier.value = "0 B";
+    _widgetOptions.connectionsInfo!.notifier.value = "";
+    _widgetOptions.outletIpByCurrentSelectedInfo!.notifier.value = "";
+
+    _widgetOptions.trafficTotalInfo!.notifier.value = "↑ 0 B";
+    _widgetOptions.trafficTotalInfo!.notifier2.value = "↓ 0 B";
+
+    _widgetOptions.trafficProxyInfo!.notifier.value = "↑ 0 B";
+    _widgetOptions.trafficProxyInfo!.notifier2.value = "↓ 0 B";
+
+    _widgetOptions.trafficSpeedInfo!.notifier.value = "↑ 0 B/s";
+    _widgetOptions.trafficSpeedInfo!.notifier2.value = "↓ 0 B/s";
+  }
+
+  void showAgreement() async {
+    String? agreement;
+    try {
+      agreement = await LocalStorage.read(userAgreementAgreedIdKey);
+    } catch (e) {}
+
+    if (agreement != null) {
+      _agreementApproved = true;
+      /*String? installer = await AutoUpdateManager.checkReplace();
+      if (installer != null) {
+        await Navigator.push(
+            context,
+            MaterialPageRoute(
+                settings: VersionUpdateScreen.routeSettings(),
+                fullscreenDialog: true,
+                builder: (context) => const VersionUpdateScreen(
+                      force: true,
+                    )));
+      }*/
+      AccessibilityUtils.setAccessibilityEnabled(
+        AccessibilityUtils.getAccessibilityEnabled(),
+      );
+      return;
+    }
+
+    AccessibilityUtils.setAccessibilityEnabled(true);
+    // karing-v2：首次使用向导只留两步（aa 2026-12-09 定三步，第 61 点
+    // aa 2026-12-11 取消第三个分流规则设置步骤：语言→国家与地区，
+    // 点下一步直接到节点面板）。协议页已取消；首次使用通知是“隐私政
+    // 策与法律声明”（第 38 点种、第 59 点更正恢复），不再弹协议页。
+    var tcontext = Translations.of(context);
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: LanguageSettingsScreen.routeSettings(),
+        fullscreenDialog: true,
+        builder: (context) => LanguageSettingsScreen(
+          canPop: false,
+          canGoBack: false,
+          nextText: () {
+            var tcontext = Translations.of(context);
+            return tcontext.meta.next;
+          },
+        ),
+      ),
+    );
+    tcontext = Translations.of(context);
+
+    // karing-v2：首次使用向导只留两步，电视模式/无障碍这一步也取消，
+    // 语言之后直接进国家与地区。
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: RegionSettingsScreen.routeSettings(),
+        fullscreenDialog: true,
+        builder: (context) => RegionSettingsScreen(
+          canPop: false,
+          canGoBack: false,
+          nextText: tcontext.meta.next,
+        ),
+      ),
+    );
+
+    var settingConfig = SettingManager.getConfig();
+    var regionCode = settingConfig.regionCode.toLowerCase();
+
+    DiversionCustomRules rules =
+        (await DiversionCustomRulesPreset.getPreset(regionCode)) ??
+        DiversionCustomRules();
+
+    // karing-v2：第 61 点（aa 2026-12-11 19:35：首次使用向导取消第三
+    // 个分流规则设置步骤）。分流规则设置页不再弹，国家与地区点下一步
+    // 直接到节点面板；地区预置分流组仍在后台直接导入（跟原来点下一步
+    // 一个效果），不想要预置的话去分流规则页自己改。
+    await DiversionCustomRules.importRules(rules);
+
+    LocalStorage.write(userAgreementAgreedIdKey, "true");
+    _agreementApproved = true;
+    setState(() {});
+    // karing-v2：国家与地区点下一步直接到节点面板；没有节点也不再
+    // 自动弹添加页，用户自己点面板上的 + 添加。
+    if (Platform.isAndroid) {
+      String version = await FlutterVpnService.getSystemVersion();
+      int? v = int.tryParse(version);
+      if (v != null && v >= 33) {
+        final status = await Permission.notification.status;
+        if (status != PermissionStatus.granted) {
+          await Permission.notification.request();
+        }
+      }
+    }
+  }
+
+  void checkError(String from, {bool showAlert = true}) async {
+    String errorPath = await PathUtils.serviceStdErrorFilePath();
+    //String? content = await FileUtils.readAndDelete(errorPath);
+    String? content;
+    try {
+      var file = File(errorPath);
+      if (await file.exists()) {
+        content = await file.readAsString();
+        content = content.trim();
+      }
+    } catch (e) {}
+
+    if (content != null && content.isNotEmpty) {
+      bool isPanic = content.contains("panic:");
+      if (!isPanic) {
+        await FileUtils.deletePath(errorPath);
+      }
+      if (!content.contains("Config expired, Please start from app") &&
+          !content.contains("FromSockAddr failed on netmask")) {
+        if (showAlert) {
+          await DialogUtils.showAlertDialog(
+            context,
+            content,
+            showCopy: true,
+            showFAQ: true,
+            withVersion: true,
+          );
+        }
+      }
+    }
+  }
+
+  void _startStateCheckTimer() {
+    if (!Platform.isAndroid) {
+      return;
+    }
+    const Duration duration = Duration(seconds: 1);
+    _timerStateChecker ??= Timer.periodic(duration, (timer) async {
+      if (AppLifecycleStateNofity.isPaused()) {
+        return;
+      }
+
+      await _checkState();
+    });
+  }
+
+  void _stopStateCheckTimer() {
+    _timerStateChecker?.cancel();
+    _timerStateChecker = null;
+  }
+
+  // karing-v2：定时测速：复用首页其它定时器同一套 Timer.periodic 写法。
+  // manual（Duration.zero）不建定时器；hourly/daily 按间隔触发。
+  // 触发时只复用手动测速 onTapSpeedTest() 的逻辑；仓库里没有后台测速能力，
+  // 也没有测速结果存储，所以自动测速就是在满足下面条件时打开同一个可见
+  // 测速页面，不做静默假测速、不编造结果记录。
+  void _startSpeedTestTimer() {
+    _stopSpeedTestTimer();
+    Duration interval = SettingManager.getConfig().speedTestIntervalDuration;
+    if (interval == Duration.zero) {
+      return;
+    }
+    _timerSpeedTest ??= Timer.periodic(interval, (timer) async {
+      if (!mounted) {
+        return;
+      }
+      // 应用切后台时不触发。
+      if (AppLifecycleStateNofity.isPaused()) {
+        return;
+      }
+      // 用户不在首页（进了设置页/订阅页等）时不触发，不把人从当前页面拽走；
+      // 测速页本身打开时首页也不是当前路由，同样不会重复触发。
+      if (ModalRoute.of(context)?.isCurrent != true) {
+        return;
+      }
+      onTapSpeedTest();
+    });
+  }
+
+  void _stopSpeedTestTimer() {
+    _timerSpeedTest?.cancel();
+    _timerSpeedTest = null;
+  }
+
+  Future<void> _checkState() async {
+    var state = await VPNService.getState();
+    await _onStateChanged(state, {});
+  }
+
+  void _connectToCurrent() async {
+    if (_currentServer.groupid != ServerManager.getUrltestGroupId()) {
+      return;
+    }
+    if (AppLifecycleStateNofity.isPaused()) {
+      return;
+    }
+    bool started = await VPNService.getStarted();
+    if (!started) {
+      String now = _currentServerForUrltest.now;
+      int delay = _currentServerForUrltest.history.delay;
+      _currentServerForUrltest.clear();
+      VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+      if (_currentServerForUrltest.now != now ||
+          _currentServerForUrltest.history.delay != delay) {
+        setState(() {});
+      }
+      return;
+    }
+    if (_timerCurrentUrltest != null) {
+      return;
+    }
+
+    _timerCurrentUrltest ??= Timer.periodic(const Duration(seconds: 1), (
+      timer,
+    ) async {
+      bool started = await VPNService.getStarted();
+      if (!started) {
+        if (_currentServerForUrltest.now.isNotEmpty ||
+            _currentServerForUrltest.history.delay != 0) {
+          _currentServerForUrltest.clear();
+          VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+          setState(() {});
+        }
+
+        return;
+      }
+      ReturnResult<CurrentServerForUrltest> result =
+          await ClashApi.getCurrentServerForUrltest(
+            ServerManager.getUrltestTagForCustom(_currentServer.tag),
+            SettingManager.getConfig().proxy.controlPort,
+          );
+      String now = _currentServerForUrltest.now;
+      int delay = _currentServerForUrltest.history.delay;
+      if (result.error != null) {
+        _currentServerForUrltest.clear();
+        VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+      } else {
+        _currentServerForUrltest = result.data!;
+        VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+        _currentServer.latency = _currentServerForUrltest.history.delay > 0
+            ? _currentServerForUrltest.history.delay.toString()
+            : _currentServerForUrltest.history.error;
+
+        ProxyConfig? proxy = ServerManager.getConfig().getByTag(
+          _currentServerForUrltest.now,
+        );
+        if (proxy != null) {
+          proxy.latency = _currentServer.latency;
+        }
+        if (_currentServer.groupid == ServerManager.getUrltestGroupId() &&
+            _currentServer.tag == kOutboundTagUrltest) {
+          if (ServerManager.getUse().selectDefault !=
+              _currentServerForUrltest.now) {
+            ServerManager.getUse().selectDefault = _currentServerForUrltest.now;
+            ServerManager.saveUse();
+          }
+        }
+      }
+      if (_currentServerForUrltest.now != now ||
+          _currentServerForUrltest.history.delay != delay) {
+        if (_currentServerForUrltest.now != now) {
+          _updateWanIP();
+        }
+        setState(() {});
+      }
+    });
+  }
+
+  void _disconnectToCurrent() {
+    //Log.w("_disconnectToCurrent");
+    if (_state != FlutterVpnServiceState.connected) {
+      _currentServerForUrltest.clear();
+      VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+    }
+
+    _timerCurrentUrltest?.cancel();
+    _timerCurrentUrltest = null;
+  }
+
+  Future<void> _updateConnections() async {
+    String connections = await FlutterVpnService.clashiApiConnections(false);
+    Connections con = Connections();
+    try {
+      var obj = jsonDecode(connections);
+      con.fromJson(obj, false);
+    } catch (err) {}
+    if (con.startTime != null) {
+      final startDurationNotify = DateTime.now()
+          .difference(con.startTime!)
+          .toString()
+          .split(".")[0];
+
+      _widgetOptions.runtimeInfo!.notifier.value = startDurationNotify;
+    }
+    _widgetOptions.trafficTotalInfo!.notifier.value =
+        "↑ " + ProxyConfUtils.convertTrafficToStringDouble(con.uploadTotal);
+
+    _widgetOptions.trafficTotalInfo!.notifier2.value =
+        "↓ " + ProxyConfUtils.convertTrafficToStringDouble(con.downloadTotal);
+
+    _widgetOptions.trafficProxyInfo!.notifier.value =
+        "↑ " +
+        ProxyConfUtils.convertTrafficToStringDouble(
+          con.uploadTotal - con.uploadTotalDirect,
+        );
+
+    _widgetOptions.trafficProxyInfo!.notifier2.value =
+        "↓ " +
+        ProxyConfUtils.convertTrafficToStringDouble(
+          con.downloadTotal - con.downloadTotalDirect,
+        );
+
+    _widgetOptions.trafficSpeedInfo!.notifier.value =
+        "↑ " +
+        ProxyConfUtils.convertTrafficToStringDouble(con.uploadSpeed) +
+        "/s";
+
+    _widgetOptions.trafficSpeedInfo!.notifier2.value =
+        "↓ " +
+        ProxyConfUtils.convertTrafficToStringDouble(con.downloadSpeed) +
+        "/s";
+
+    // karing-v2：底部栏一行流量跑动（aa 2026-12-09）。用总量 1 秒
+    // 差分算 proxy/direct 速度：direct 增量就是 direct 速度，
+    // proxy 增量 = 总量增量 - direct 增量。第一次没上轮总量时不算，
+    // 只记下本轮总量、等下一秒再算。负数（服务重启总量回落）按 0 算。
+    if (_prevUpTotal >= 0 &&
+        _prevDownTotal >= 0 &&
+        _prevUpDirect >= 0 &&
+        _prevDownDirect >= 0) {
+      final directUp = (con.uploadTotalDirect - _prevUpDirect).clamp(0, 1 << 62);
+      final directDown =
+          (con.downloadTotalDirect - _prevDownDirect).clamp(0, 1 << 62);
+      final totalUp = (con.uploadTotal - _prevUpTotal).clamp(0, 1 << 62);
+      final totalDown = (con.downloadTotal - _prevDownTotal).clamp(0, 1 << 62);
+      final proxyUp = (totalUp - directUp).clamp(0, 1 << 62);
+      final proxyDown = (totalDown - directDown).clamp(0, 1 << 62);
+      _statusTrafficNotifier.value =
+          "proxy ↑${ProxyConfUtils.convertTrafficToStringDouble(proxyUp)}/s "
+          "↓${ProxyConfUtils.convertTrafficToStringDouble(proxyDown)}/s | "
+          "direct ↑${ProxyConfUtils.convertTrafficToStringDouble(directUp)}/s "
+          "↓${ProxyConfUtils.convertTrafficToStringDouble(directDown)}/s";
+    }
+    _prevUpTotal = con.uploadTotal;
+    _prevDownTotal = con.downloadTotal;
+    _prevUpDirect = con.uploadTotalDirect;
+    _prevDownDirect = con.downloadTotalDirect;
+
+    if (SettingManager.getConfig().dev.devMode) {
+      _widgetOptions.memoryInfo!.notifier.value =
+          "${ProxyConfUtils.convertTrafficToStringDouble(con.memory)}/${ProxyConfUtils.convertTrafficToStringDouble(con.memoryTotal)}/${con.goroutines}";
+      _widgetOptions.connectionsInfo!.notifier.value =
+          "${con.connectionsInCount}/${con.connectionsOutCount}";
+    } else {
+      _widgetOptions.memoryInfo!.notifier.value =
+          ProxyConfUtils.convertTrafficToStringDouble(con.memory);
+      _widgetOptions.connectionsInfo!.notifier.value = con.connectionsInCount
+          .toString();
+    }
+  }
+
+  Future<void> _connectToService() async {
+    bool started = await VPNService.getStarted();
+    if (!started) {
+      return;
+    }
+    if (AppLifecycleStateNofity.isPaused()) {
+      return;
+    }
+    await _updateConnections();
+    const Duration duration = Duration(seconds: 1);
+    _timerConnectToCore ??= Timer.periodic(duration, (timer) async {
+      if (AppLifecycleStateNofity.isPaused()) {
+        return;
+      }
+      await _updateConnections();
+      _updateNetStateLocalNotifications();
+    });
+
+    _updateWanIP();
+    _updateDirectWanIP();
+  }
+
+  Future<void> _disconnectToService() async {
+    _removeNetStateLocalNotifications();
+    //Log.w("_disconnectToService");
+    _timerConnectToCore?.cancel();
+    _timerConnectToCore = null;
+    // karing-v2：断开后清掉流量差分基线和底部栏流量文字（aa 2026-12-09：
+    // 下次连上重新算，不拿旧总量算出离谱速度；断开时底部栏也不留旧流量）。
+    _prevUpTotal = -1;
+    _prevDownTotal = -1;
+    _prevUpDirect = -1;
+    _prevDownDirect = -1;
+    _statusTrafficNotifier.value = "";
+    resetWidgetNotifier();
+  }
+
+  void _updateVpnStateLocalNotifications(String state) {
+    /*LocalNotifications.notifiy(
+        kLocalNotificationsIdVpnStateId,
+        kLocalNotificationsIdVpnState,
+        AppUtils.getName(),
+        state,
+        "",
+        () => null);*/
+  }
+  void _updateWanIP() async {
+    var setting = SettingManager.getConfig();
+    if (!setting.uiScreen.widgets.contains(
+      OutletIpByCurrentSelectedInfoCard.id(),
+    )) {
+      return;
+    }
+    bool started = await VPNService.getStarted();
+    if (!started) {
+      return;
+    }
+
+    final iplocal = await NetworkUtils.getOutletIp(
+      setting.proxy.mixedForwardPort,
+    );
+
+    _widgetOptions.outletIpByCurrentSelectedInfo!.notifier.value =
+        iplocal.item1 != null
+        ? "${EmojiUtils.countryCodeToEmoji(iplocal.item1!.countryCode)} ${iplocal.item1!.ip}"
+        : "";
+  }
+
+  void _updateDirectWanIP() async {
+    bool started = await VPNService.getStarted();
+    if (!started) {
+      return;
+    }
+    var setting = SettingManager.getConfig();
+
+    var now = DateTime.now();
+    var last = DateTime.tryParse(setting.dns.clientSubnetLatestUpdate);
+    if (setting.dns.clientSubnet.isNotEmpty) {
+      if (last != null) {
+        Duration dur = now.difference(last);
+        if (dur < const Duration(hours: 1)) {
+          return;
+        }
+      }
+    }
+    setting.dns.clientSubnetLatestUpdate = now.toString();
+    final result = await HttpUtils.httpGetRequest(
+      "https://checkip.amazonaws.com/",
+      setting.proxy.mixedDirectPort,
+      null,
+      const Duration(seconds: 3),
+      null,
+      null,
+    );
+
+    if (result.error != null) {
+      return;
+    }
+    String ip = result.data!.trim();
+    if (NetworkUtils.isIpv4(ip) || NetworkUtils.isIpv6(ip)) {
+      if (setting.dns.clientSubnet != ip) {
+        setting.dns.clientSubnet = ip;
+        SettingManager.save();
+      }
+    }
+    //_widgetOptions.outletIpByDirectInfo!.notifier.value = ip;
+  }
+
+  void _updateNetStateLocalNotifications() {
+    /*final tcontext = Translations.of(context);
+    String title =
+        "${tcontext.netSpeed} ↑ $_trafficUpSpeedNotify ↓ $_trafficDownSpeedNotify";
+
+    String content =
+        "${tcontext.HomeScreen.trafficProxy} ↑ $_trafficUpTotalProxyNotify ↓ $_trafficDownTotalProxyNotify \n";
+    content +=
+        "${tcontext.HomeScreen.trafficTotal} ↑ $_trafficUpTotalNotify ↓ $_trafficDownTotalNotify\n";
+    LocalNotifications.notifiy(kLocalNotificationsIdNetStateId,
+        kLocalNotificationsIdNetState, title, content, "", () => null);*/
+  }
+
+  void _removeNetStateLocalNotifications() {
+    //LocalNotifications.remove(kLocalNotificationsIdNetStateId);
+  }
+
+  void _init() async {
+    Biz.onEventInitAllFinish.add(() async {
+      if (Platform.isAndroid) {
+        if (SettingManager.getConfig().ui.excludeFromRecent) {
+          FlutterVpnService.setExcludeFromRecents(true);
+        }
+      }
+      await _onInitAllFinish();
+    });
+  }
+
+  void initQuickAction() async {
+    if (!Platform.isIOS && !Platform.isAndroid) {
+      return;
+    }
+    String connect = AppSchemeActions.connectAction();
+    String disconnect = AppSchemeActions.disconnectAction();
+    try {
+      _quickActions ??= QuickActions();
+      await _quickActions!.initialize((String shortcutType) async {
+        if (_quickActionWorking) {
+          return;
+        }
+        _quickActionWorking = true;
+        var state = await VPNService.getState();
+        if (shortcutType == connect) {
+          if (state != FlutterVpnServiceState.invalid &&
+              state != FlutterVpnServiceState.disconnected) {
+            MoveToBackgroundUtils.moveToBackground(
+              duration: const Duration(milliseconds: 300),
+            );
+            _quickActionWorking = false;
+            return;
+          }
+
+          ReturnResultError? err = await start("quickAction");
+          if (err == null) {
+            MoveToBackgroundUtils.moveToBackground(
+              duration: const Duration(milliseconds: 300),
+            );
+          }
+        } else if (shortcutType == disconnect) {
+          if (state == FlutterVpnServiceState.connected) {
+            await stop();
+          }
+          MoveToBackgroundUtils.moveToBackground(
+            duration: const Duration(milliseconds: 300),
+          );
+        }
+        _quickActionWorking = false;
+      });
+
+      await _quickActions!.setShortcutItems(<ShortcutItem>[
+        ShortcutItem(type: connect, localizedTitle: 'ON', icon: 'ic_launcher'),
+        ShortcutItem(
+          type: disconnect,
+          localizedTitle: 'OFF',
+          icon: 'ic_launcher',
+        ),
+      ]);
+    } catch (err, stacktrace) {
+      Log.w("initQuickAction exception ${err.toString()}");
+    }
+  }
+
+  Future<void> _onInitAllFinish() async {
+    NoticeManager.onEventCheck.add(() {
+      setState(() {});
+    });
+    BoardProviderNoticeManager.onEventCheck.add(() {
+      setState(() {});
+    });
+    AutoUpdateManager.onEventCheck.add(() {
+      setState(() {});
+    });
+    DialogUtils.faqCallback = (BuildContext context, String text) async {
+      CommonDialog.loadFAQByError(context, text, true);
+    };
+
+    //checkError("_onInitAllFinish", showAlert: false);
+
+    if (_currentServer.tag.isEmpty) {
+      ProxyConfig? config = ServerManager.getMostRecent();
+      if (config != null) {
+        _currentServer = config;
+        if (_currentServer.groupid != ServerManager.getUrltestGroupId()) {
+          ProxyConfig? server;
+          if (_currentServer.tag.isNotEmpty) {
+            if (_currentServer.groupid.isNotEmpty) {
+              server = ServerManager.getConfig().getByGroupIdAndTag(
+                _currentServer.groupid,
+                _currentServer.tag,
+              );
+            }
+            server ??= ServerManager.getConfig().getByTag(_currentServer.tag);
+          }
+          if (server != null) {
+            _currentServer = server;
+          }
+        } else {
+          _currentServer.latency = "";
+        }
+        VPNService.setCurrent(_currentServer);
+        _currentServerForUrltest.clear();
+        VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+      } else {
+        _currentServer = ServerManager.getUrltest();
+        VPNService.setCurrent(_currentServer);
+        _currentServerForUrltest.clear();
+        VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+        ServerManager.addRecent(_currentServer);
+        ServerManager.saveUse();
+      }
+    }
+
+    Biz.onEventRequestStartVPN = _onRequestStartVPN;
+
+    VPNService.onEventStateChanged.add(_onStateChanged);
+    ServerManager.onEventAddConfig(hashCode, _onEventAddConfig);
+    ServerManager.onEventUpdateConfig(hashCode, _onEventUpdateConfig);
+    ServerManager.onEventLatencyUpdate(hashCode, _onEventLatencyUpdate);
+    ServerManager.onEventRemoveConfig(hashCode, _onEventRemoveConfig);
+    ServerManager.onEventEnableConfig(hashCode, _onEventEnableConfig);
+    ServerManager.onEventRemoteTrafficReload(
+      hashCode,
+      (String groupid) {
+        setState(() {});
+      },
+      (String groupid) {
+        setState(() {});
+      },
+    );
+    ServerManager.onEventReloadFromZip(hashCode, _onEventReloadFromZip);
+    ServerManager.onEventTestLatency(hashCode, _onEventTestLatency);
+    AppLifecycleStateNofity.onStateResumed(hashCode, _onStateResumed);
+    AppLifecycleStateNofity.onStatePaused(hashCode, _onStatePaused);
+
+    if (Platform.isWindows || Platform.isLinux) {
+      // karing-v2：第 67 点：一键导入链接三个选项默认都打开；启动时自动注册
+      // kav2/clash/sing-box 三个协议（原来只自动注册 kav2，另外两个要
+      // 手动开开关才注册；开关本身读的是系统注册表状态，注册了就显示开）。
+      for (final scheme in [
+        SystemSchemeUtils.getKav2Scheme(),
+        SystemSchemeUtils.getClashScheme(),
+        SystemSchemeUtils.getSingboxScheme(),
+      ]) {
+        final registerErr = await SystemSchemeUtils.register(scheme);
+        if (registerErr != null) {
+          Log.w("register $scheme scheme failed: $registerErr");
+        }
+      }
+    }
+
+    VpnActionHandler.vpnConnect = _vpnConnect;
+    VpnActionHandler.vpnDisconnect = _vpnDisconnect;
+    VpnActionHandler.vpnReconnect = _vpnReconnect;
+    initQuickAction();
+    _onInitAllFinished = true;
+
+    setState(() {});
+    if (!AppLifecycleStateNofity.isPaused()) {
+      _onStateResumed();
+    }
+    bool noConfig = ServerManager.getConfig().getServersCount(true) == 0;
+    if (noConfig) {
+      bool started = await VPNService.getStarted();
+
+      if (!started) {
+        bool hasBackup = await _hasAutoBackup();
+        if (hasBackup) {
+          var tcontext = Translations.of(context);
+          await DialogUtils.showAlertDialog(
+            context,
+            tcontext.meta.noProfileGotAutoBackup,
+            showCopy: false,
+            showFAQ: true,
+            withVersion: true,
+          );
+        }
+      }
+    }
+    if (PlatformUtils.isPC()) {
+      if (SettingManager.getConfig().autoConnectAfterLaunch) {
+        var state = await VPNService.getState();
+        if (state == FlutterVpnServiceState.invalid ||
+            state == FlutterVpnServiceState.disconnected) {
+          await start("launch");
+        }
+      }
+    } else if (Platform.isAndroid) {
+      String? command = await MainChannel.call("getCommand", {});
+      if (command == "connect") {
+        ReturnResultError? err = await start("launch");
+        if (err == null) {
+          MoveToBackgroundUtils.moveToBackground(
+            duration: const Duration(milliseconds: 300),
+          );
+        }
+      } else if (command == "disconnect") {
+        await stop();
+        MoveToBackgroundUtils.moveToBackground(
+          duration: const Duration(milliseconds: 300),
+        );
+      } else if (command == "reconnect") {
+        await stop();
+        ReturnResultError? err = await start("launch");
+        if (err == null) {
+          MoveToBackgroundUtils.moveToBackground(
+            duration: const Duration(milliseconds: 300),
+          );
+        }
+      }
+    }
+    if (_initUrl.isNotEmpty) {
+      await SchemeHandler.handle(context, _initUrl);
+      _initUrl = "";
+    }
+
+    setState(() {});
+  }
+
+  Future<void> _vpnConnect(String from, bool background) async {
+    Future.delayed(const Duration(seconds: 0), () async {
+      ReturnResultError? error = await start(from);
+      if (error == null) {
+        if (background) {
+          MoveToBackgroundUtils.moveToBackground(
+            duration: const Duration(milliseconds: 300),
+          );
+        }
+      }
+    });
+  }
+
+  Future<void> _vpnDisconnect(String from, bool background) async {
+    Future.delayed(const Duration(seconds: 0), () async {
+      await stop();
+      if (background) {
+        MoveToBackgroundUtils.moveToBackground(
+          duration: const Duration(milliseconds: 300),
+        );
+      }
+    });
+  }
+
+  Future<void> _vpnReconnect(String from, bool background) async {
+    Future.delayed(const Duration(seconds: 0), () async {
+      await stop();
+      ReturnResultError? error = await start(from);
+      if (error == null) {
+        if (background) {
+          MoveToBackgroundUtils.moveToBackground(
+            duration: const Duration(milliseconds: 300),
+          );
+        }
+      }
+    });
+  }
+
+  Future<ReturnResultError?> _onRequestStartVPN(String from) async {
+    if (ServerManager.getUpdateDirty()) {
+      ServerManager.setDirty(true);
+    }
+    if (_state == FlutterVpnServiceState.connected) {
+      return await checkAndReload(from, disableShowAlertDialog: true);
+    }
+    if (_state == FlutterVpnServiceState.disconnected) {
+      return await start(from, disableShowAlertDialog: true);
+    }
+    return null;
+  }
+
+  Future<void> _onStateChanged(
+    FlutterVpnServiceState state,
+    Map<String, String> params,
+  ) async {
+    if (_state == state) {
+      return;
+    }
+    //print("_onStateChanged $_state->$state");
+
+    _state = state;
+    if (state == FlutterVpnServiceState.disconnected) {
+      _disconnectToCurrent();
+      _disconnectToService();
+      Biz.vpnStateChanged(false);
+      _updateVpnStateLocalNotifications("stop");
+      //checkError("onStateChanged");
+    } else if (state == FlutterVpnServiceState.connecting) {
+    } else if (state == FlutterVpnServiceState.connected) {
+      if (!AppLifecycleStateNofity.isPaused()) {
+        _connectToCurrent();
+        _connectToService();
+      }
+
+      Biz.vpnStateChanged(true);
+      _updateVpnStateLocalNotifications("start");
+    } else if (state == FlutterVpnServiceState.reasserting) {
+      _disconnectToCurrent();
+      _disconnectToService();
+      _updateVpnStateLocalNotifications("restart");
+    } else if (state == FlutterVpnServiceState.disconnecting) {
+      _stopStateCheckTimer();
+    } else {
+      _disconnectToCurrent();
+      _disconnectToService();
+      Biz.vpnStateChanged(false);
+      _stopStateCheckTimer();
+    }
+
+    setState(() {});
+
+    if (Platform.isWindows && params.isNotEmpty) {
+      Log.w("VPNService process exit :${params.toString()}");
+    }
+  }
+
+  Future<void> _onEventAddConfig(ServerConfigGroupItem item) async {
+    if (_currentServer.groupid.isEmpty) {
+      _currentServer = ServerManager.getUrltest();
+      VPNService.setCurrent(_currentServer);
+
+      ServerManager.addRecent(_currentServer);
+      ServerManager.saveUse();
+    }
+    var settingConfig = SettingManager.getConfig();
+    if (settingConfig.autoBackup.enable && settingConfig.autoBackup.addProfile) {
+      _autoBackup();
+    }
+  }
+
+  Future<void> _onEventUpdateConfig(List<ServerConfigGroupItem> groups) async {
+    bool reload = false;
+    for (var group in groups) {
+      if (group.enable && group.reloadAfterProfileUpdate) {
+        reload = true;
+        break;
+      }
+    }
+    if (!reload) {
+      setState(() {});
+      return;
+    }
+
+    await setServerAndReload(
+      "onEventUpdateConfig",
+      reason: t.meta.appNotifyWithReason(
+        p: t.meta.reconnect,
+        p1: t.reloadReason.profileUpdate,
+      ),
+    );
+  }
+
+  Future<void> _onEventLatencyUpdate(Set<ServerConfigGroupItem> groups) async {
+    bool reload = false;
+    for (var group in groups) {
+      if (group.enable && group.testLatencyAutoRemove) {
+        reload = true;
+        break;
+      }
+    }
+    if (!reload) {
+      setState(() {});
+      return;
+    }
+
+    await setServerAndReload(
+      "onEventLatencyUpdate",
+      reason: t.meta.appNotifyWithReason(
+        p: t.meta.reconnect,
+        p1: t.reloadReason.latencyTest,
+      ),
+    );
+  }
+
+  Future<void> _onEventRemoveConfig(
+    String groupid,
+    bool enable,
+    bool hasDeviersionGroup,
+  ) async {
+    bool noConfig = ServerManager.getConfig().getServersCount(false) == 0;
+    var settingConfig = SettingManager.getConfig();
+    if (settingConfig.autoBackup.enable &&
+        settingConfig.autoBackup.removeProfile &&
+        !noConfig) {
+      _autoBackup();
+    }
+    /*if (!enable) {
+      return;
+    }
+    bool noConfig = ServerManager.getConfig().getServersCount(false) == 0;
+    if (noConfig) {
+      _currentServer = ProxyConfig();
+      VPNService.setCurrent(_currentServer);
+
+      await stop();
+
+      return;
+    }
+    if (groupid == _currentServer.groupid) {
+      _currentServer = ServerManager.getUrltest();
+      VPNService.setCurrent(_currentServer);
+
+      ServerManager.addRecent(_currentServer);
+      ServerManager.saveUse();
+    }
+    await setServerAndReload("onEventRemoveConfig");*/
+  }
+
+  Future<void> _onEventEnableConfig(String groupid, bool enable) async {
+    /*bool noConfig = ServerManager.getConfig().getServersCount(false) == 0;
+    if (noConfig) {
+      _currentServer = ProxyConfig();
+      VPNService.setCurrent(_currentServer);
+
+      await stop();
+
+      return;
+    }
+    if (!enable) {
+      return;
+    }
+    if (groupid == _currentServer.groupid) {
+      _currentServer = ServerManager.getUrltest();
+      VPNService.setCurrent(_currentServer);
+
+      ServerManager.addRecent(_currentServer);
+      ServerManager.saveUse();
+    }
+    await setServerAndReload("onEventEnableConfig");*/
+  }
+
+  Future<void> _onEventReloadFromZip() async {
+    ProxyConfig? config = ServerManager.getMostRecent();
+    if (config != null) {
+      _currentServer = config;
+      if (_currentServer.groupid != ServerManager.getUrltestGroupId()) {
+        ProxyConfig? server;
+        if (_currentServer.tag.isNotEmpty) {
+          if (_currentServer.groupid.isNotEmpty) {
+            server = ServerManager.getConfig().getByGroupIdAndTag(
+              _currentServer.groupid,
+              _currentServer.tag,
+            );
+          }
+          server ??= ServerManager.getConfig().getByTag(_currentServer.tag);
+        }
+
+        if (server != null) {
+          _currentServer = server;
+        }
+      }
+
+      VPNService.setCurrent(_currentServer);
+    } else {
+      _currentServer = ServerManager.getUrltest();
+      VPNService.setCurrent(_currentServer);
+
+      ServerManager.addRecent(_currentServer);
+      ServerManager.saveUse();
+    }
+
+    setState(() {});
+  }
+
+  Future<void> _onEventTestLatency(
+    String groupid,
+    String tag,
+    bool start,
+    bool finish,
+  ) async {
+    if (!mounted) {
+      return;
+    }
+
+    if ((groupid == _currentServer.groupid && tag == _currentServer.tag) ||
+        (tag == _currentServerForUrltest.now)) {
+      ServerConfigGroupItem? item = ServerManager.getByGroupId(groupid);
+      if (item != null) {
+        ProxyConfig? ppc = item.getByTag(tag);
+        if (ppc != null) {
+          _currentServer.latency = ppc.latency;
+          setState(() {});
+        }
+      }
+    }
+    if (finish) {
+      if (ServerManager.getUrltestGroupId() == _currentServer.groupid) {
+        if (SettingManager.getConfig()
+            .autoSelect
+            .updateCurrentServerAfterManualUrltest) {
+          await ClashApi.updateUrltestCheck(
+            SettingManager.getConfig().proxy.controlPort,
+          );
+          ReturnResult<CurrentServerForUrltest> result =
+              await ClashApi.getCurrentServerForUrltest(
+                ServerManager.getUrltestTagForCustom(_currentServer.tag),
+                SettingManager.getConfig().proxy.controlPort,
+              );
+
+          if (result.error != null) {
+            _currentServerForUrltest.clear();
+            VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+          } else {
+            _currentServerForUrltest = result.data!;
+            VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+            _currentServer.latency = _currentServerForUrltest.history.delay > 0
+                ? _currentServerForUrltest.history.delay.toString()
+                : _currentServerForUrltest.history.error;
+
+            ProxyConfig? proxy = ServerManager.getConfig().getByTag(
+              _currentServerForUrltest.now,
+            );
+            if (proxy != null) {
+              proxy.latency = _currentServer.latency;
+            }
+            if (_currentServer.groupid == ServerManager.getUrltestGroupId() &&
+                _currentServer.tag == kOutboundTagUrltest) {
+              if (ServerManager.getUse().selectDefault !=
+                  _currentServerForUrltest.now) {
+                ServerManager.getUse().selectDefault =
+                    _currentServerForUrltest.now;
+                ServerManager.saveUse();
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Future<void> _onStateResumed() async {
+    _checkState();
+
+    _startStateCheckTimer();
+    _startSpeedTestTimer();
+
+    _connectToCurrent();
+    _connectToService();
+
+    // karing-v2：打开/切回软件不再自动弹通知条（用户要求取消；未读通知
+    // 仍在设置齿轮上打红点，点通知看下一条的逻辑也不动）。
+    var setting = SettingManager.getConfig();
+    if (setting.ui.tvMode) {
+      _focusNodeSwitch.requestFocus();
+    }
+  }
+
+  Future<void> _onStatePaused() async {
+    _stopStateCheckTimer();
+    _stopSpeedTestTimer();
+
+    _disconnectToCurrent();
+    _disconnectToService();
+  }
+
+  Future<bool> _hasAutoBackup() async {
+    String dir = await PathUtils.backupDir();
+    var files = FileUtils.recursionFile(dir, extensionFilter: {".zip"});
+    return files.isNotEmpty;
+  }
+
+  Future<void> _autoBackup() async {
+    var now = DateTime.now();
+    String dir = await PathUtils.backupDir();
+    String fileName =
+        "${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}.zip";
+    String filePath = path.join(dir, fileName);
+    final err = await ServerManager.backupToZip(context, filePath);
+    if (err != null) {
+      Log.w("autoBackup failed: ${err.toString()}");
+    }
+
+    var files = FileUtils.recursionFile(dir, extensionFilter: {".zip"});
+    // karing-v2：按天保留（默认 30 天），删掉超过保留天数的旧备份。
+    final retentionDays = SettingManager.getConfig().autoBackup.retentionDays;
+    final cutoff = now.subtract(Duration(days: retentionDays));
+    for (var file in files) {
+      if (file == filePath) {
+        continue;
+      }
+      try {
+        final modified = await File(file).lastModified();
+        if (modified.isBefore(cutoff)) {
+          await FileUtils.deletePath(file);
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<Tuple2<ReturnResultError?, int?>> setServer() async {
+    final tcontext = Translations.of(context);
+    String savePath = await PathUtils.serviceCoreConfigFilePath();
+    VPNServiceSetServerOptions options = VPNServiceSetServerOptions();
+    options.disabledServerError = tcontext.HomeScreen.disabledServer(p: _currentServer.tag);
+    options.invalidServerError = tcontext.HomeScreen.invalidServer(p: _currentServer.tag);
+    options.expiredServerError = tcontext.HomeScreen.expiredServer;
+    ReturnResultError? resultError;
+    if (_currentServer.groupid.isEmpty) {
+      _currentServer = ServerManager.getUrltest();
+    }
+    try {
+      resultError = await VPNService.setServer(
+        _currentServer,
+        options,
+        SingboxExportType.karing,
+        null,
+        "",
+        savePath,
+      );
+    } catch (err, stacktrace) {
+      resultError = ReturnResultError(
+        "${err.toString()}\n\n${StackTraceUtils.trim(stacktrace, null)}",
+      );
+      Log.w(
+        "setServer exception: ${err.toString()}\n\n${StackTraceUtils.trim(stacktrace, null)}",
+      );
+    }
+
+    if (resultError != null) {
+      return Tuple2(resultError, options.allOutboundsTags.length);
+    }
+    if (PlatformUtils.isMobile()) {
+      int maxCount = Platform.isIOS ? 3000 : 12000;
+      if (options.allOutboundsTags.length > maxCount) {
+        String description = Platform.isIOS
+            ? tcontext.HomeScreen.tooMuchServers(
+                p: options.allOutboundsTags.length,
+                p1: maxCount,
+              )
+            : tcontext.HomeScreen.tooMuchServers2(
+                p: options.allOutboundsTags.length,
+                p1: maxCount,
+              );
+        _showNotifyWarningContent(description, ignorePaused: true);
+      }
+    }
+
+    return Tuple2(null, options.allOutboundsTags.length);
+  }
+
+  Future<bool> startVPN() async {
+    return await Biz.startOrRestartIfDirtyVPN(context, "HomeScreen");
+  }
+
+  Future<ReturnResultError?> setServerAndReload(
+    String from, {
+    bool disableShowAlertDialog = false,
+    String reason = "",
+  }) async {
+      if (SettingManager.getConfig().chainProxy.isNotEmpty) {
+        final tcontext = Translations.of(context);
+        await DialogUtils.showAlertDialog(
+          context,
+          tcontext.meta.urlTestCustomGroupChainProxyDeprecated,
+          showCopy: true,
+          showFAQ: true,
+          withVersion: true,
+        );
+      }
+    if (_state != FlutterVpnServiceState.connected) {
+      return null;
+    }
+
+    SettingManager.setDirty(false);
+    ServerManager.setDirty(false);
+    ServerManager.setUpdateDirty(false);
+
+    await ProxyCluster.stop();
+    _disconnectToCurrent();
+    _disconnectToService();
+    _currentServerForUrltest.clear();
+    VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+
+    setState(() {});
+    var result = await setServer();
+    bool tunMode = await VPNService.getTunMode();
+    if (result.item1 == null) {
+      final tcontext = Translations.of(context);
+      AccessibilityUtils.announce(context, tcontext.meta.reconnect);
+      var err = await VPNService.reload(
+        VPNService.getTimeoutByOutboundCount(result.item2!, tunMode),
+      );
+
+      if (err != null) {
+        AccessibilityUtils.announce(context, err.message);
+        if (!disableShowAlertDialog) {
+          CommonDialog.handleStartError(context, err);
+        }
+        return err;
+      }
+      AccessibilityUtils.announce(context, tcontext.meta.connected);
+      if (PlatformUtils.isPC()) {
+        var settingConfig = SettingManager.getConfig();
+        if (settingConfig.proxy.enableCluster) {
+          String? error = await ProxyCluster.start();
+          if (error != null) {
+            if (!disableShowAlertDialog) {
+              DialogUtils.showAlertDialog(
+                context,
+                error,
+                showCopy: true,
+                showFAQ: true,
+                withVersion: true,
+              );
+            }
+            return ReturnResultError(error);
+          }
+        }
+      }
+
+      if (reason.isNotEmpty) {
+        _showNotifyContent(reason);
+      }
+    } else {
+      await VPNService.stop();
+      await Zashboard.stop();
+    }
+
+    return null;
+  }
+
+  void onTapSetting() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: SettingsScreen.routeSettings(),
+        builder: (context) => const SettingsScreen(),
+      ),
+    );
+    await checkAndReload("onTapSetting");
+    // karing-v2：设置页可能改了测速间隔，按新值重建定时器。
+    _startSpeedTestTimer();
+    setState(() {});
+  }
+
+  // karing-v2：扫码添加（aa 2026-12-11：第 47 点）：打开扫码页，扫到
+  // 二维码内容后自动进添加配置链接页（链接已填好），用户直接改备注
+  // 保存；返回后刷新节点列表。扫码页本身已分平台：手机用相机扫，电
+  // 脑上截屏扫屏幕上的二维码；这里只复用它，不新写扫码逻辑。
+  Future<void> onTapScanQrcode() async {
+    final result = await Navigator.push<QrcodeScanResult>(
+      context,
+      MaterialPageRoute(
+        settings: AddProfileByScanQrcodeScanScreen.routeSettings(),
+        builder: (context) => const AddProfileByScanQrcodeScanScreen(),
+      ),
+    );
+    if (result == null || result.qrcode == null || result.qrcode!.isEmpty) {
+      return;
+    }
+    if (!mounted) {
+      return;
+    }
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: AddProfileByLinkOrContentScreen.routeSettings(),
+        builder: (context) => AddProfileByLinkOrContentScreen(
+          urlOrContent: result.qrcode!,
+        ),
+      ),
+    );
+    await checkAndReload("onTapScanQrcode");
+    setState(() {});
+  }
+
+  Future<void> onTapShowAddProfile() async {
+    await GroupHelper.showAddProfile(context, false);
+    await checkAndReload("onTapShowAddProfile");
+    setState(() {});
+  }
+
+  void onTapSpeedTest() async {
+    final tcontext = Translations.of(context);
+    var setting = SettingManager.getConfig();
+    await WebviewHelper.loadUrl(
+      context,
+      setting.speedTest,
+      "HSS_speedTest",
+      title: tcontext.SettingsScreen.speedTest,
+    );
+  }
+
+  void onTapLink() async {
+    final tcontext = Translations.of(context);
+    if (SettingManager.getConfig().uiScreen.myLink.isEmpty) {
+      await DialogUtils.showAlertDialog(
+        context,
+        tcontext.HomeScreen.myLinkEmpty,
+      );
+    } else {
+      await WebviewHelper.loadUrl(
+        context,
+        SettingManager.getConfig().uiScreen.myLink,
+        "HSS_myLink",
+        title: SettingManager.getConfig().uiScreen.myLink,
+      );
+    }
+  }
+
+  void onTapAppleTV() async {
+    GroupHelper.showAppleTVByScanQRCode(context);
+  }
+
+  void onTapHtmlBoard() async {
+    bool ok = await startVPN();
+    if (!ok) {
+      return;
+    }
+    GroupHelper.showHtmlBoard(context, "home");
+  }
+
+  void onTapNetShare() async {
+    await GroupHelper.showNetShare(context, "home");
+    await checkAndReload("onTapNetShare");
+    setState(() {});
+  }
+
+  void onTapStatistics() async {
+    await GroupHelper.showStatistics(context, "home");
+    await checkAndReload("onTapStatistics");
+    setState(() {});
+  }
+
+  void onTapBackupAndSync() async {
+    await GroupHelper.showBackupAndSync(context);
+    await checkAndReload("onTapBackupAndSync");
+    setState(() {});
+  }
+
+  void onTapMyProfiles() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: MyProfilesScreen.routeSettings(),
+        builder: (context) => const MyProfilesScreen(),
+      ),
+    );
+    await checkAndReload("onTapMyProfiles");
+    setState(() {});
+  }
+
+  void onTapAddProfile() async {
+    await GroupHelper.showAddProfile(context, false);
+    await checkAndReload("onTapAddProfile");
+    setState(() {});
+  }
+
+  void onTapAddProfileByAgreement() async {
+    await GroupHelper.showAddProfile(context, true);
+    await checkAndReload("onTapAddProfileByAgreement");
+    setState(() {});
+  }
+
+  void onTapAddProfileByStart() async {
+    await GroupHelper.showAddProfile(context, false);
+    await checkAndReload("onTapAddProfileByStart");
+    setState(() {});
+  }
+
+  void onTapPerApp() async {
+    bool tunMode = await VPNService.getTunMode();
+    if (!tunMode) {
+      return;
+    }
+    if (Platform.isAndroid) {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          settings: PerAppAndroidScreen.routeSettings(),
+          builder: (context) => const PerAppAndroidScreen(),
+        ),
+      );
+    } /*else if (Platform.isMacOS) {
+      await Navigator.push(
+          context,
+          MaterialPageRoute(
+              settings: PerAppMacosScreen.routeSettings(),
+              builder: (context) => const PerAppMacosScreen()));
+    }*/
+    await checkAndReload("onTapPerApp");
+    setState(() {});
+  }
+
+  void onTapDNS() async {
+    await GroupHelper.showDns(context);
+    await checkAndReload("onTapDNS");
+    setState(() {});
+  }
+
+  void onTapDiversion() async {
+    await GroupHelper.showDeversion(context);
+    await checkAndReload("onTapDiversion");
+    setState(() {});
+  }
+
+  void onTapDiversionRules() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: DiversionRulesScreen.routeSettings(),
+        builder: (context) => const DiversionRulesScreen(),
+      ),
+    );
+    await checkAndReload("onTapDiversionRules");
+    setState(() {});
+  }
+
+  void onTapNetCheck() async {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: NetCheckScreen.routeSettings(),
+        builder: (context) => const NetCheckScreen(),
+      ),
+    );
+  }
+
+  void onTapOutletIp(BuildContext context) async {
+    final tcontext = Translations.of(context);
+    var widgets = [];
+    widgets.add(
+      ListTile(
+        leading: Icon(Icons.copy),
+        title: Text(tcontext.meta.copy),
+        onTap: () async {
+          Navigator.pop(context);
+          try {
+            await Clipboard.setData(
+              ClipboardData(
+                text: _widgetOptions
+                    .outletIpByCurrentSelectedInfo!
+                    .notifier
+                    .value,
+              ),
+            );
+          } catch (e) {}
+        },
+      ),
+    );
+
+    showSheetWidgets(context: context, widgets: widgets);
+  }
+
+  void onTapNotice(NoticeItem noticeItem) async {
+    InAppNotifications.dismiss();
+    if (noticeItem.url.isNotEmpty) {
+      String url = await UrlLauncherUtils.reorganizationUrlWithAnchor(
+        noticeItem.url,
+      );
+      if (!context.mounted) {
+        return;
+      }
+      await WebviewHelper.loadUrl(
+        context,
+        url,
+        "HSS_notice",
+        title: noticeItem.title,
+      );
+    } else {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          settings: RichtextViewScreen.routeSettings(),
+          builder: (context) => RichtextViewScreen(
+            title: t.meta.notice,
+            file: "",
+            content: noticeItem.content,
+          ),
+        ),
+      );
+    }
+    noticeItem.readed = true;
+    NoticeManager.save();
+    BoardProviderNoticeManager.save();
+
+    setState(() {});
+    Future.delayed(const Duration(seconds: 0), () async {
+      if (!mounted) {
+        return;
+      }
+      _showNotify();
+    });
+  }
+
+  Future<String> getConnectionsUrl(bool noConnections) async {
+    return await ClashApi.getConnectionsUrl(
+      SettingManager.getConfig().proxy.controlPort,
+      noConnections: noConnections,
+    );
+  }
+
+  Future<void> onTapServerSelect() async {
+    ProxyConfig? result = await Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: ServerSelectScreen.routeSettings(),
+        builder: (context) => ServerSelectScreen(
+          singleSelect: ServerSelectScreenSingleSelectedOption(
+            selectedServer: _currentServer,
+            showAutoSelect: true,
+            showDirect: true,
+            showBlock: true,
+            showUrltestGroup: true,
+          ),
+          multiSelect: null,
+          autoUpdateLatencyHistory:
+              _currentServer.groupid == ServerManager.getUrltestGroupId(),
+        ),
+      ),
+    );
+    if (result != null) {
+      // karing-v2：换了当前节点后表格跟随新节点所在分组。
+      _tableGroupId = "";
+      if (!_currentServer.isSame(result) || ServerManager.getDirty()) {
+        _currentServer = result;
+        _currentServerForUrltest.clear();
+        VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+        ServerManager.addRecent(result);
+        var use = ServerManager.getUse();
+        if (use.selectDefault != result.tag &&
+            result.latency.isNotEmpty &&
+            int.tryParse(result.latency) != null &&
+            result.type != kOutboundTypeUrltest) {
+          use.selectDefault = result.tag;
+        }
+        // karing-v2：状态栏换节点，未连接时也要启动代理（与双击同逻辑）。
+        // setServerAndReload 在未连接时直接 return，只改内存里的
+        // _currentServer，配置文件不重新生成、服务也不启动。
+        if (_state == FlutterVpnServiceState.connected) {
+          await setServerAndReload("ServerSelectScreen");
+        } else if (_state == FlutterVpnServiceState.disconnected ||
+            _state == FlutterVpnServiceState.invalid) {
+          await start("ServerSelectScreen");
+        } else {
+          // 连接/断开进行中：节点已换，先提示用户稍候，不静默丢单。
+          await DialogUtils.showAlertDialog(context, "正在连接/断开中，请稍候再试");
+        }
+      } else {
+        _currentServer = result;
+      }
+      VPNService.setCurrent(_currentServer);
+    }
+    ServerManager.setDirty(false);
+    ServerManager.setUpdateDirty(false);
+    setState(() {});
+  }
+
+  /// karing-v2：节点表格双击行设为当前节点。
+  /// 复用 onTapServerSelect 拿到结果后的同一段逻辑，不新增选节点逻辑。
+  Future<void> _onTableSelectServer(ProxyConfig server) async {
+    // karing-v2：用户双击节点就是真的要连接（aa 2026-12-09：只有双击
+    // 节点才连接）。测延迟中途双击，清掉 test-only 标记，测完不再
+    // 断开服务。
+    Biz.isTestOnlyServiceStart = false;
+    if (!_currentServer.isSame(server) || ServerManager.getDirty()) {
+      _currentServer = server;
+      // karing-v2：换了当前节点后表格跟随新节点所在分组。
+      _tableGroupId = "";
+      _currentServerForUrltest.clear();
+      VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+      ServerManager.addRecent(server);
+      var use = ServerManager.getUse();
+      if (use.selectDefault != server.tag &&
+          server.latency.isNotEmpty &&
+          int.tryParse(server.latency) != null &&
+          server.type != kOutboundTypeUrltest) {
+        use.selectDefault = server.tag;
+      }
+      // karing-v2：双击选节点后要启动代理。setServerAndReload 在未连接时
+      // 直接 return，之前双击只换了当前节点、代理没开、图标也不转；
+      // 未连接时改调 start()（内部先 setServer 再启动服务，起来后
+      // 离子圈转、系统代理按设置自动开）。
+      // karing-v2：双击只启动服务、不碰电脑系统代理（aa 2026-12-09：
+      // 双击开代理是绕过大陆模式上网，不是把电脑代理开关也开启——
+      // 电脑代理一开就变成全局上网了。系统代理只由“连接后自动设置
+      // 系统代理”开关（start()/restart() 里按开关决定）或顶栏代理
+      // 开关手动控制，双击不绕过开关直接开）。
+      if (_state == FlutterVpnServiceState.connected) {
+        await setServerAndReload("ServerTableCard");
+      } else if (_state == FlutterVpnServiceState.disconnected ||
+          _state == FlutterVpnServiceState.invalid) {
+        await start("ServerTableCard");
+      } else {
+        // 连接/断开进行中：节点已换，先提示用户稍候，不静默丢单。
+        await DialogUtils.showAlertDialog(context, "正在连接/断开中，请稍候再试");
+      }
+    } else {
+      _currentServer = server;
+      // karing-v2：双击已是当前的节点、未连接时同样启动代理。
+      if (_state == FlutterVpnServiceState.disconnected ||
+          _state == FlutterVpnServiceState.invalid) {
+        await start("ServerTableCard");
+      } else if (_state != FlutterVpnServiceState.connected) {
+        await DialogUtils.showAlertDialog(context, "正在连接/断开中，请稍候再试");
+      }
+    }
+    VPNService.setCurrent(_currentServer);
+    ServerManager.setDirty(false);
+    ServerManager.setUpdateDirty(false);
+    setState(() {});
+  }
+
+  Future<ReturnResultError?> checkAndReload(
+    String from, {
+    bool disableShowAlertDialog = false,
+  }) async {
+    if (_state != FlutterVpnServiceState.connected) {
+      return null;
+    }
+    if (SettingManager.getDirty() || ServerManager.getDirty()) {
+      if (_currentServer.groupid.isEmpty) {
+        _currentServer = ServerManager.getUrltest();
+        VPNService.setCurrent(_currentServer);
+
+        ServerManager.addRecent(_currentServer);
+        ServerManager.saveUse();
+      }
+      if (SettingManager.getDirty()) {
+        SettingManager.setDirty(false);
+        SettingManager.save();
+      }
+
+      ServerManager.setDirty(false);
+      ServerManager.setUpdateDirty(false);
+
+      return await setServerAndReload(
+        from,
+        disableShowAlertDialog: disableShowAlertDialog,
+      );
+    }
+    return null;
+  }
+
+  Future<ReturnResultError?> onTapToggle(String from) async {
+    bool started = await VPNService.getStarted();
+    if (started) {
+      await stop();
+      return null;
+    } else {
+      return await start(from);
+    }
+  }
+
+  Future<void> stop() async {
+    _currentServerForUrltest.clear();
+    VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+    await ProxyCluster.stop();
+    await Zashboard.stop();
+    if (_currentServer.groupid == ServerManager.getUrltestGroupId()) {
+      _currentServer.latency = "";
+      _currentServerForUrltest.history.clear();
+    }
+    await VPNService.stop();
+    final tcontext = Translations.of(context);
+    AccessibilityUtils.announce(context, tcontext.meta.disconnected);
+  }
+
+  Future<ReturnResultError?> start(
+    String from, {
+    bool disableShowAlertDialog = false,
+  }) async {
+      if (SettingManager.getConfig().chainProxy.isNotEmpty) {
+        final tcontext = Translations.of(context);
+        await DialogUtils.showAlertDialog(
+          context,
+          tcontext.meta.urlTestCustomGroupChainProxyDeprecated,
+          showCopy: true,
+          showFAQ: true,
+          withVersion: true,
+        );
+      }
+    _currentServerForUrltest.clear();
+    VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
+    await ProxyCluster.stop();
+
+    if (!_agreementApproved) {
+      return ReturnResultError("agreement");
+    }
+
+    if (Platform.isWindows) {
+      List<String> filePaths = [PathUtils.serviceExePath()];
+      List<String> dirPaths = [PathUtils.flutterAssetsDir()];
+      for (var filePath in filePaths) {
+        var file = File(filePath);
+        bool exist = await file.exists();
+        if (!exist) {
+          final tcontext = Translations.of(context);
+          if (!disableShowAlertDialog) {
+            DialogUtils.showAlertDialog(
+              context,
+              tcontext.fileNotExistReinstall(p: filePath),
+              showCopy: true,
+              showFAQ: true,
+              withVersion: true,
+            );
+          }
+          Log.w("start failed: ${tcontext.fileNotExistReinstall(p: filePath)}");
+          return ReturnResultError(tcontext.fileNotExistReinstall(p: filePath));
+        }
+      }
+      for (var filePath in dirPaths) {
+        var file = Directory(filePath);
+        bool exist = await file.exists();
+        if (!exist) {
+          final tcontext = Translations.of(context);
+          if (!disableShowAlertDialog) {
+            DialogUtils.showAlertDialog(
+              context,
+              tcontext.fileNotExistReinstall(p: filePath),
+              showCopy: true,
+              showFAQ: true,
+              withVersion: true,
+            );
+          }
+          Log.w("start failed: ${tcontext.fileNotExistReinstall(p: filePath)}");
+          return ReturnResultError(tcontext.fileNotExistReinstall(p: filePath));
+        }
+      }
+    }
+    if (Platform.isIOS || Platform.isMacOS) {
+      final List<ConnectivityResult> connectivityResult = await (Connectivity()
+          .checkConnectivity());
+      if (connectivityResult.contains(ConnectivityResult.none)) {
+        final tcontext = Translations.of(context);
+        if (!disableShowAlertDialog) {
+          DialogUtils.showAlertDialog(context, tcontext.noNetworkConnect);
+        }
+        return ReturnResultError(tcontext.noNetworkConnect);
+      }
+    }
+
+    var state = await VPNService.getState();
+    if (state == FlutterVpnServiceState.connecting ||
+        state == FlutterVpnServiceState.connected ||
+        state == FlutterVpnServiceState.disconnecting ||
+        state == FlutterVpnServiceState.reasserting) {
+      if (!disableShowAlertDialog) {
+        DialogUtils.showAlertDialog(
+          context,
+          "start failed: wrong state $state",
+          showCopy: true,
+          showFAQ: true,
+          withVersion: true,
+        );
+      }
+      Log.w("start failed: wrong state $state");
+      return ReturnResultError("start failed: wrong state $state");
+    }
+
+    setState(() {});
+    if (Platform.isLinux && await VPNService.getTunMode()) {
+      //String? installer = await AutoUpdateManager.checkReplace();
+      //if (installer != null) {
+      //  return null;
+      //}
+      final servicePath = PathUtils.serviceExePath();
+      if (!await FlutterVpnService.isServiceAuthorized(servicePath)) {
+        String? password = await DialogUtils.showPasswordInputDialog(context);
+        if (password == null || password.isEmpty) {
+          setState(() {});
+          return null;
+        }
+        final result = await FlutterVpnService.authorizeService(
+          servicePath,
+          password,
+        );
+        if (result != null) {
+          if (!disableShowAlertDialog) {
+            await DialogUtils.showAlertDialog(context, result.message);
+            return VPNService.convertErr(result);
+          } else {
+            setState(() {});
+            return VPNService.convertErr(result);
+          }
+        }
+      }
+    }
+    var result = await setServer();
+    bool tunMode = await VPNService.getTunMode();
+    if (result.item1 != null) {
+      setState(() {});
+
+      if (!disableShowAlertDialog) {
+        CommonDialog.handleStartError(context, result.item1!);
+      }
+      return result.item1;
+    }
+
+    SettingManager.setDirty(false);
+    ServerManager.setDirty(false);
+    ServerManager.setUpdateDirty(false);
+    final tcontext = Translations.of(context);
+    AccessibilityUtils.announce(context, tcontext.meta.connecting);
+    var err = await VPNService.start(
+      VPNService.getTimeoutByOutboundCount(result.item2!, tunMode),
+    );
+
+    setState(() {});
+    if (err != null) {
+      if (err.message == "willCompleteAfterReboot") {
+        err.message = t.meta.willCompleteAfterRebootInstall;
+      } else if (err.message == "requestNeedsUserApproval") {
+        err.message = t.meta.requestNeedsUserApproval;
+      } else if (err.message.contains("FullDiskAccessPermissionRequired")) {
+        /*try {
+          String cmd = await getChmodCmd();
+          await Clipboard.setData(ClipboardData(text: cmd));
+          if (!context.mounted) {
+            return err;
+          }
+        } catch (ex) {}*/
+        Log.w("start failed: FullDiskAccessPermissionRequired ${err.message}");
+        err.message = t.meta.FullDiskAccessPermissionRequired;
+      }
+      if (!disableShowAlertDialog) {
+        CommonDialog.handleStartError(context, err);
+      }
+      AccessibilityUtils.announce(context, err.message);
+      return err;
+    }
+    AccessibilityUtils.announce(context, tcontext.meta.connected);
+    if (PlatformUtils.isPC()) {
+      var settingConfig = SettingManager.getConfig();
+      if (settingConfig.proxy.enableCluster) {
+        String? error = await ProxyCluster.start();
+        if (error != null) {
+          if (!disableShowAlertDialog) {
+            DialogUtils.showAlertDialog(
+              context,
+              error,
+              showCopy: true,
+              showFAQ: true,
+              withVersion: true,
+            );
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  Future<String> getChmodCmd() async {
+    Directory? sharedDirectory = await FlutterVpnService.getAppGroupDirectory(
+      AppUtils.getGroupId(),
+    );
+    String dirPath = sharedDirectory!.path.replaceAll(' ', '\\ ');
+    return "chmod g+rw $dirPath";
+    /*String cmd = "chmod g+rw ${AppUtils.getGroupId()}";
+    String workingDirectory = sharedDirectory!.parent.path;
+    final result = await Process.run('zsh', ["-c", cmd],
+        workingDirectory: workingDirectory);
+    //await Process.run('zsh', ["chmod", "g+rw", sharedDirectory!.path]);
+    print("${result.exitCode}, ${result.stderr}, ${result.stdout}");*/
+  }
+
+  void onOutboundModeChanged(Mode mode) async {
+    await setServerAndReload("outbound_mode");
+    // karing-v2：代理模式联动电脑系统代理（aa 2026-12-09：只有设置
+    // 全局代理才打开电脑代理开关，设置别的模式（绕过大陆/规则/
+    // 直连）这个开关自动关闭、电脑代理开关也关闭）。放重载后面，
+    // 避免 restart() 里按 autoSetSystemProxy 设的代理盖掉这里的
+    // 决定。只在服务已连接时改——服务没跑时开系统代理会指向没监听
+    // 的本地端口、直接断网。
+    final state = await VPNService.getState();
+    if (state == FlutterVpnServiceState.connected) {
+      await VPNService.setSystemProxy(mode == Mode.global);
+    }
+  }
+
+  void onTunChanged(bool value) async {
+    await setServerAndReload("tun");
+  }
+
+  void onTunRouteExclusionChanged(bool value) async {
+    await checkAndReload("tun_route_exclusion");
+  }
+
+  void onSystemProxyPressed() async {
+    if (Platform.isMacOS || Platform.isLinux) {
+      final rulePort = SettingManager.getConfig().proxy.mixedRulePort;
+      final forwardPort = SettingManager.getConfig().proxy.mixedForwardPort;
+      final rule =
+          "export https_proxy=http://127.0.0.1:$rulePort http_proxy=http://127.0.0.1:$rulePort all_proxy=socks5://127.0.0.1:$rulePort";
+      final forward =
+          "export https_proxy=http://127.0.0.1:$forwardPort http_proxy=http://127.0.0.1:$forwardPort all_proxy=socks5://127.0.0.1:$forwardPort";
+      List<Widget> widgets = [
+        ListTile(
+          title: Text("${t.meta.copy} $rule"),
+          onTap: () async {
+            Navigator.pop(context);
+
+            try {
+              await Clipboard.setData(ClipboardData(text: rule));
+            } catch (e) {}
+          },
+        ),
+        ListTile(
+          title: Text("${t.meta.copy} $forward"),
+          onTap: () async {
+            Navigator.pop(context);
+
+            try {
+              await Clipboard.setData(ClipboardData(text: forward));
+            } catch (e) {}
+          },
+        ),
+      ];
+
+      showSheetWidgets(context: context, widgets: widgets);
+    }
+  }
+
+  void onConnectionsInfoPressed() async {
+    String connectionsUrl = await getConnectionsUrl(false);
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: NetConnectionsScreen.routeSettings(),
+        builder: (context) => NetConnectionsScreen(
+          connectionsUrl: connectionsUrl,
+          checkStarted: true,
+        ),
+      ),
+    );
+    await checkAndReload("onConnectionsInfoPressed");
+  }
+
+  void onConnectionsInfoLongPress() async {
+    final port = SettingManager.getConfig().proxy.controlPort;
+    await ClashApi.resetNetwork(port);
+    await ClashApi.resetOutboundConnections(port);
+  }
+
+  @override
+  void onProtocolUrlReceived(String url) {
+    Log.i("onProtocolUrlReceived: $url");
+    if (!mounted) {
+      return;
+    }
+    if (!_onInitAllFinished) {
+      _initUrl = url;
+      return;
+    }
+    SchemeHandler.handle(context, url);
+  }
+
+  @override
+  void dispose() {
+    _topBarScrollController.dispose();
+    _focusNodeSwitch.dispose();
+    _widgetOptions.focusToKeys.clear();
+    _focusNodeRuntimeInfo.dispose();
+    _focusNodeMemoryInfo.dispose();
+    _focusNodeConnectionsInfo.dispose();
+    _focusNodeOutletIpByCurrentSelectedInfo.dispose();
+    // _focusNodeOutletIpByDirectInfo.dispose();
+    _focusNodeTrafficTotalInfo.dispose();
+    _focusNodeTrafficProxyInfo.dispose();
+    _focusNodeTrafficSpeedInfo.dispose();
+    _focusNodeProfileSubTraffic.dispose();
+    _focusNodeOutboundMode.dispose();
+    _focusNodeTun.dispose();
+    _focusNodeTunRouteExclusion.dispose();
+    _focusNodeSystemProxy.dispose();
+    _focusNodeSystemProxyBypass.dispose();
+    _focusNodeMyProfiles.dispose();
+    _focusNodeAddProfile.dispose();
+    _focusNodePerApp.dispose();
+    _focusNodeDns.dispose();
+    _focusNodeDiversion.dispose();
+    _focusNodeDiversionRules.dispose();
+    _focusNodeNetCheck.dispose();
+    _focusNodeSpeedTest.dispose();
+    _focusNodeMyLink.dispose();
+    _focusNodeAppleTv.dispose();
+    _focusNodeHtmlBoard.dispose();
+    _focusNodeNetshare.dispose();
+    _focusNodeStatistics.dispose();
+    _focusNodeBackupAndSync.dispose();
+
+    VPNService.onEventStateChanged.remove(_onStateChanged);
+    ServerManager.removeListener(hashCode);
+    AppLifecycleStateNofity.onStateResumed(hashCode, null);
+    AppLifecycleStateNofity.onStatePaused(hashCode, null);
+
+    ErrorReporterUtils.register(null);
+    _stopStateCheckTimer();
+    _stopSpeedTestTimer();
+
+    _disconnectToService();
+    _disconnectToCurrent();
+
+    protocolHandler.removeListener(this);
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    Size windowSize = MediaQuery.of(context).size;
+    AutoUpdateCheckVersion checkVersion = AutoUpdateManager.getVersionCheck();
+    final notices = NoticeManager.getNotices();
+    final providerNotices = BoardProviderNoticeManager.getNotices();
+    NoticeItem? noticeItem;
+    BoardProviderNoticeItem? providerNoticeItem;
+    for (var notice in notices) {
+      noticeItem = notice.getFirstUnread();
+      if (noticeItem != null) {
+        break;
+      }
+    }
+    for (var notice in providerNotices) {
+      var provider = BoardProviderManager.getBindedProvider();
+      if (provider != null) {
+        providerNoticeItem = notice.getFirstUnread(provider.id);
+        if (providerNoticeItem != null) {
+          break;
+        }
+      }
+    }
+    final hasSettingBadge =
+        checkVersion.newVersion ||
+        noticeItem != null ||
+        providerNoticeItem != null;
+
+    var themes = Provider.of<Themes>(context, listen: false);
+    Color? color = theme.colorScheme.surface;
+    final groupid = getCurrentGroupId();
+    if (_widgetOptions.profileSubTraffic!.notifier.value != groupid) {
+      _widgetOptions.profileSubTraffic!.notifier.value = groupid;
+    }
+
+    // karing-v2：节点表格数据（当前显示的分组），只读现有 ServerManager 数据。
+    // _tableGroupId 为空时跟随当前节点所在分组；点分组胶囊后固定显示该分组；
+    // 选“所有”时显示全部节点的合并列表。
+    final tableGroupId = _tableGroupId.isEmpty ? groupid : _tableGroupId;
+    final tableGroups = ServerManager.getConfig().items;
+    List<ProxyConfig> tableServers = [];
+    if (tableGroupId == ThemeDefine.kAllGroupsId) {
+      for (final item in tableGroups) {
+        tableServers.addAll(item.servers);
+      }
+    } else {
+      for (final item in tableGroups) {
+        if (item.groupid == tableGroupId) {
+          tableServers = item.servers;
+          break;
+        }
+      }
+    }
+
+    final decoration = getBackgroundDecoration();
+    return Focus(
+      onKeyEvent: onKeyEvent,
+      canRequestFocus: false,
+      skipTraversal: true,
+      child: Scaffold(
+        // karing-v2：无壁纸时页面底色用网页版浅色 #f3f8f4 / 深色 #17171a。
+        backgroundColor: decoration == null
+            ? ThemeDefine.webBg(context)
+            : null,
+        appBar: PreferredSize(
+          preferredSize: Size.zero,
+          child: AppBar(
+            systemOverlayStyle: SystemUiOverlayStyle(
+              systemNavigationBarIconBrightness: decoration == null
+                  ? themes.getStatusBarIconBrightness(context)
+                  : Brightness
+                        .light, //must be light if has decoration, or transparent does not work if light theme on android
+              systemNavigationBarColor: decoration == null
+                  ? color
+                  : Colors.transparent,
+              systemNavigationBarDividerColor: Colors.transparent,
+              statusBarColor: decoration == null ? color : Colors.transparent,
+              statusBarBrightness: themes.getStatusBarBrightness(context),
+              statusBarIconBrightness: themes.getStatusBarIconBrightness(
+                context,
+              ),
+              systemStatusBarContrastEnforced: true,
+            ),
+          ),
+        ),
+        body: Container(
+          width: double.infinity,
+          height: double.infinity,
+          decoration: decoration,
+          child: SafeArea(
+            // karing-v2：工具栏位置（aa 2026-12-09：设置里切置顶栏/
+            // 左侧栏两种模式）。left 时工具栏竖着放左边、分组胶囊留
+            // 在主区顶部；top 时就是原来的顶栏。表格/右侧栏/状态栏
+            // 两边共用同一份，不分叉。
+            child: SettingManager.getConfig().ui.toolbarPosition == "left"
+                ? Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _buildLeftToolbar(hasSettingBadge),
+                      Expanded(
+                        child: Column(
+                          children: [
+                            // 左侧栏模式：分组胶囊放主区顶部，不带背景框
+                            // （aa 2026-12-09：分组栏背景框取消、太难看——
+                            // 胶囊直接放页面底色上，底边框也不要）。
+                            // karing-v2：第 74 点：分组栏下边距缩小到与上边距
+                            // 一样（aa 2026-12-11：分组栏上下边距不统一）。
+                            // 上边距是容器顶 10；下边距原来是容器底 10 +
+                            // 表格顶 6 = 16，比上面大。容器底改成 4，
+                            // 4 + 6 = 10，跟上边距一样。表格顶 6 是
+                            // 第 35 点定的，不动它。
+                            Container(
+                              padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+                              child: _buildPillsBar(),
+                            ),
+                            Expanded(
+                              child: Row(
+                                crossAxisAlignment:
+                                    CrossAxisAlignment.stretch,
+                                children: [
+                                  Expanded(
+                                    // karing-v2：表头/九宫格调整栏锁死——卡片不再包在
+                                    // SingleChildScrollView 里整卡滚，滚动发生在卡片
+                                    // 内部的行列表/九宫格上；_scrollController 下传给
+                                    // 卡片，键盘上下键翻页行为不变。
+                                    child: Padding(
+                                      // karing-v2：节点面板边距（aa 2026-12-09：左右
+                                      // 12→2，上边 8→6 再往上移 2px），下边 8 不动。
+                                      padding: const EdgeInsets.fromLTRB(
+                                        2,
+                                        6,
+                                        2,
+                                        8,
+                                      ),
+                                      child: ServerTableCard(
+                                        key: _tableKey,
+                                        servers: tableServers,
+                                        groups: tableGroups,
+                                        currentGroupId: tableGroupId,
+                                        currentTag: _currentServer.tag,
+                                        isGridView: _isGridView,
+                                        scrollController: _scrollController,
+                                        onSelectServer: _onTableSelectServer,
+                                        onSelectGroup: (gid) {
+                                          setState(() {
+                                            _tableGroupId = gid;
+                                          });
+                                        },
+                                      ),
+                                    ),
+                                  ),
+                                  // karing-v2：右侧栏（宽屏），右上角 × 可关闭，顶栏按钮可重新打开。
+                                  if (_showRightPanel &&
+                                      windowSize.width >= 900)
+                                    SizedBox(
+                                      width: 320,
+                                      child: _buildRightPanel(),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            // karing-v2：底部状态栏（连接开关 + 当前节点与延迟 + 本地端口 +
+                            // 测当前节点延迟）。
+                            _buildStatusBar(),
+                          ],
+                        ),
+                      ),
+                    ],
+                  )
+                : Column(
+                    children: [
+                      // karing-v2：v2rayN 风格顶栏（品牌图标 + 视图切换 + 测延迟 +
+                      // 代理/TUN 开关 + 代理模式 + 主题切换 + 设置）。
+                      _buildTopBar(hasSettingBadge),
+                      Expanded(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Expanded(
+                              // karing-v2：表头/九宫格调整栏锁死——卡片不再包在
+                              // SingleChildScrollView 里整卡滚，滚动发生在卡片
+                              // 内部的行列表/九宫格上；_scrollController 下传给
+                              // 卡片，键盘上下键翻页行为不变。
+                              child: Padding(
+                                // karing-v2：节点面板边距 2/6/2/8（aa 2026-12-09）。
+                                padding:
+                                    const EdgeInsets.fromLTRB(2, 6, 2, 8),
+                                child: ServerTableCard(
+                                  key: _tableKey,
+                                  servers: tableServers,
+                                  groups: tableGroups,
+                                  currentGroupId: tableGroupId,
+                                  currentTag: _currentServer.tag,
+                                  isGridView: _isGridView,
+                                  scrollController: _scrollController,
+                                  onSelectServer: _onTableSelectServer,
+                                  onSelectGroup: (gid) {
+                                    setState(() {
+                                      _tableGroupId = gid;
+                                    });
+                                  },
+                                ),
+                              ),
+                            ),
+                            // karing-v2：右侧栏（宽屏），右上角 × 可关闭，顶栏按钮可重新打开。
+                            if (_showRightPanel && windowSize.width >= 900)
+                              SizedBox(width: 320, child: _buildRightPanel()),
+                          ],
+                        ),
+                      ),
+                      // karing-v2：底部状态栏（连接开关 + 当前节点与延迟 + 本地端口 +
+                      // 测当前节点延迟）。
+                      _buildStatusBar(),
+                    ],
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// karing-v2：v2rayN 风格顶栏（网页版效果图）。
+  /// 宽屏一行：品牌 → 分组胶囊 → 视图切换 → 代理/TUN 开关 → 代理模式下拉
+  /// → 深色切换 → 右侧栏按钮 → 扫码添加 → 设置齿轮；窄屏自动换行
+  /// （胶囊占满一行）。
+
+  /// karing-v2：顶栏中间控件（aa 2026-12-09：工具栏位置可切换）。
+  /// 横向（top 置顶栏）时控件排成一行、间距用宽；竖向（left 左侧栏）
+  /// 时控件上下叠、间距用高。其余逻辑（开关、视图、规则、下拉、深色、
+  /// 右侧栏、扫码、设置）两边共用同一份，不分叉。
+  List<Widget> _middleControlWidgets({
+    bool vertical = false,
+    required bool hasSettingBadge,
+  }) {
+    final mode = proxyModeFromSetting();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final showRightPanelButton = MediaQuery.of(context).size.width >= 900;
+    // karing-v2：左侧栏间距统一 4px（aa 2026-12-09：竖排时重启/
+    // 代理/TUN/列表九宫格/测速/规则模式/深色/右侧栏/设置这 8 处
+    // 之间都是 4px）；置顶栏横排不动，还是原来传的 v。
+    Widget gap(double v) =>
+        vertical ? const SizedBox(height: 4) : SizedBox(width: v);
+      // karing-v2：代理/TUN 两个开关放最前面、列表图标前面（aa 2026-12-07 定）。
+      // 视图切换两个图标分开排，是两个独立按钮、中间留空隙
+      // （原来两个紧挨着、像一个整体；aa 2026-12-06 要求分开）。
+      // 列表放前面、九宫格放后面（aa 2026-12-06 定）。
+      // 当前激活的那个用主题色高亮；点哪个切哪个。
+      final accent = ThemeDefine.accentColor(context);
+      final inactiveColor = ThemeDefine.bodyTextColor(context);
+      // karing-v2：模式地球图标状态（aa 2026-12-09：统一用网格地球
+      // 图标；代理未启用蓝色、启用绿色并转动）。只为测延迟启动的
+      // 服务不算已连接（aa 2026-12-09：只有双击节点才连接，测延迟
+      // 时地球不转、不变绿）。
+      final proxyRunning =
+          _state == FlutterVpnServiceState.connected &&
+          !Biz.isTestOnlyServiceStart &&
+          _currentServer.tag.isNotEmpty;
+      final globeColor = proxyRunning
+          ? ThemeDefine.accentColor(context)
+          : Colors.blue;
+      final modeLabel = switch (mode) {
+        Mode.global => "全局代理",
+        Mode.bypass => "绕过大陆",
+        Mode.rule => "规则",
+        Mode.direct => "直连",
+      };
+      return [
+        // karing-v2：工具栏位置切换（aa 2026-12-09：默认左侧栏；点这
+        // 个图标在置顶栏/左侧栏之间切换，放在重启图标前面。图标按当
+        // 前位置显示要去的那边：左侧栏时显示横向分栏（切到置顶栏），
+        // 置顶栏时显示纵向分栏（切到左侧栏）；点完立即生效，不用重启）。
+        _topIconBox(
+          children: [
+            _topIconButton(
+              icon: vertical ? Icons.horizontal_split : Icons.vertical_split,
+              tooltip: vertical ? "切换到置顶栏" : "切换到左侧栏",
+              onPressed: () {
+                SettingManager.getConfig().ui.toolbarPosition =
+                    vertical ? "top" : "left";
+                SettingManager.setDirty(true);
+                setState(() {});
+              },
+            ),
+          ],
+        ),
+        gap(2),
+        // karing-v2：代理开关前加“重启服务器”图标（aa 2026-12-08：
+        // v2rayN 同款重启服务器功能，不换节点、只把代理核心停掉再用
+        // 当前配置重新拉起来；服务未运行时点它会提示“服务未在运行”）。
+        // karing-v2：顶栏间距按预览收紧（aa 2026-12-08：真机与预览
+        // 相差太多，几项间距太大）。重启图标后 4 → 2，两个开关后
+        // 8 → 4，列表图标后 4 → 2；其余图标本来就紧贴着。
+        _topIconBox(
+          children: [
+            _topIconButton(
+              icon: Icons.refresh,
+              tooltip: "重启服务器",
+              onPressed: () => _tableKey.currentState?.restartService(),
+            ),
+          ],
+        ),
+        gap(2),
+        _TopBarSwitch(
+          label: "代理",
+          getValue: VPNService.getSystemProxyEnable,
+          onChanged: _onSystemProxyToggle,
+          pollOnWindows: true,
+          onLabelTap: onSystemProxyPressed,
+          // karing-v2：竖排时标签在上、开关在下（aa 2026-12-09）。
+          vertical: vertical,
+        ),
+        gap(4),
+        _TopBarSwitch(
+          label: "TUN",
+          getValue: VPNService.getTunMode,
+          onChanged: _onTunToggle,
+          // karing-v2：竖排时标签在上、开关在下（aa 2026-12-09）。
+          vertical: vertical,
+        ),
+        gap(4),
+        // karing-v2：列表/九宫格两个图表按钮为一组、共一个背景框
+        // （aa 2026-12-08）。两按钮在框里紧挨着，原来中间 2px
+        // 的空去掉了；框与测速组之间留 2px。
+        // karing-v2：竖排时两个图标上下叠、不并排（aa 2026-12-09）。
+        _topIconBox(
+          vertical: vertical,
+          children: [
+            _topIconButton(
+              icon: Icons.view_list,
+              tooltip: "列表视图",
+              color: !_isGridView ? accent : inactiveColor,
+              onPressed: !_isGridView ? null : () => _setViewMode(false),
+            ),
+            _topIconButton(
+              icon: Icons.grid_view,
+              tooltip: "九宫格视图",
+              color: _isGridView ? accent : inactiveColor,
+              onPressed: _isGridView ? null : () => _setViewMode(true),
+            ),
+          ],
+        ),
+        gap(2),
+        // karing-v2：第 79 点：功能栏的两个测延迟图标都取消（aa
+        // 2026-12-11）。测当前组延迟走表头“延迟”列那颗测速表
+        // （第 78 点），测全部延迟暂无工具栏入口（切到“所有”分
+        // 组再点表头那颗即测全部）。第 84 点（aa 2026-12-12）：
+        // 功能栏测着时的转圈提示也取消，改成表头那颗测速表图标
+        // 本身转圈（绿色，测完恢复），这里不再另显示一个转圈。
+        // karing-v2：代理模式切换（aa 2026-12-08：折叠图标默认贴着前
+        // 面文字，不要固定距离）。不用 DropdownButton——它按最宽的那
+        // 项（全局代理/绕过大陆）定宽，选“规则”这种短词时箭头离文字
+        // 老远；改成 PopupMenuButton，按钮是“文字+箭头”的紧凑 Row，
+        // 宽跟着当前选项走，箭头永远贴着文字。
+        PopupMenuButton<Mode>(
+          tooltip: "代理模式：$modeLabel",
+          initialValue: mode,
+          onSelected: (value) => _setOutboundMode(value),
+          itemBuilder: (context) => const [
+            PopupMenuItem(value: Mode.global, child: Text("全局代理")),
+            PopupMenuItem(value: Mode.bypass, child: Text("绕过大陆")),
+            PopupMenuItem(value: Mode.rule, child: Text("规则")),
+            PopupMenuItem(value: Mode.direct, child: Text("直连")),
+          ],
+          // karing-v2：竖排时图标在上、全部字竖着排、箭头在下
+          // （aa 2026-12-09：选方案二、图标+全部字体显示；横排时
+          // 还是“文字+箭头”横着显示，不动）。
+          // karing-v2：图标统一用网格地球图标（aa 2026-12-09：不分
+          // 模式都用同一个地球图标；代理未启用蓝色、启用绿色并转动）。
+          child: vertical
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _ModeGlobeIcon(spinning: proxyRunning, color: globeColor),
+                    const SizedBox(height: 2),
+                    Text(
+                      switch (mode) {
+                        Mode.global => "全\n局\n代\n理",
+                        Mode.bypass => "绕\n过\n大\n陆",
+                        Mode.rule => "规\n则",
+                        Mode.direct => "直\n连",
+                      },
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: ThemeDefine.scaledFontSize(14),
+                        height: 1.35,
+                        fontWeight: ThemeDefine.kFontWeightBody,
+                        color: ThemeDefine.bodyTextColor(context),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Icon(
+                      Icons.arrow_drop_down,
+                      size: 16,
+                      color: ThemeDefine.bodyTextColor(context),
+                    ),
+                  ],
+                )
+              : Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // karing-v2：置顶栏也一样改（aa 2026-12-09：置顶栏功
+                    // 能图标向左侧栏一样设计；模式下拉前面也加网格地球
+                    // 图标，同样蓝色/绿色+转动）。
+                    _ModeGlobeIcon(spinning: proxyRunning, color: globeColor),
+                    const SizedBox(width: 4),
+                    Text(
+                      modeLabel,
+                      style: TextStyle(
+                        fontSize: ThemeDefine.scaledFontSize(14),
+                        fontWeight: ThemeDefine.kFontWeightBody,
+                        color: ThemeDefine.bodyTextColor(context),
+                      ),
+                    ),
+                    Icon(
+                      Icons.arrow_drop_down,
+                      size: 18,
+                      color: ThemeDefine.bodyTextColor(context),
+                    ),
+                  ],
+                ),
+        ),
+        // karing-v2：规则模式与深色切换之间竖排时留 4px（aa 2026-12-09：
+        // 左侧栏间距统一 4px；原来竖排是 0px 紧挨着。横排不动）。
+        if (vertical) gap(4),
+        _topIconBox(
+          children: [
+            _topIconButton(
+              icon: isDark ? Icons.light_mode : Icons.dark_mode,
+              tooltip: isDark ? "浅色模式" : "深色模式",
+              onPressed: _toggleTheme,
+            ),
+          ],
+        ),
+        gap(2),
+        // karing-v2：右侧栏开关和设置齿轮也放进中间控件滚动区（aa
+        // 2026-12-08：后面两个图标往下移了、全部对齐；设置图标在
+        // 缩小版面时也要一样被隐藏、不是锁定不动）。原来它俩在滚动区
+        // 外面、直接挂在顶栏 Row 上垂直居中，而滚动区里的图标被底部
+        // 8px 留白顶到上面，两边差 6px 左右、看着就是后两个往下掉；
+        // 现在全进同一个 Row，同一条基线对齐，窄屏时一起滑走、再
+        // 滑回来，跟测延迟/规则/深色这些图标一个待遇。
+        // karing-v2：右侧栏开关也加背景框（aa 2026-12-08：工具图标
+        // 都加背景框），单个图标一个框。
+        if (showRightPanelButton)
+          _topIconBox(
+            children: [
+              _topIconButton(
+                icon: _showRightPanel ? Icons.info : Icons.info_outline,
+                tooltip: "右侧栏",
+                onPressed: () {
+                  setState(() {
+                    _showRightPanel = !_showRightPanel;
+                  });
+                },
+              ),
+            ],
+          ),
+        if (showRightPanelButton) gap(2),
+        // karing-v2：扫码添加（aa 2026-12-11：第 47 点）：设置图标前面
+        // 加扫码图标，点它扫码加节点。左侧栏竖着排时在设置上面，置顶
+        // 栏横着排时在设置左边；跟设置图标一样，两边共用这一份。
+        _topIconBox(
+          children: [
+            _topIconButton(
+              icon: Icons.qr_code_scanner,
+              tooltip: "扫码添加",
+              onPressed: onTapScanQrcode,
+            ),
+          ],
+        ),
+        gap(2),
+        // karing-v2：设置齿轮也加背景框（aa 2026-12-08：工具图标
+        // 都加背景框），单个图标一个框。
+        _topIconBox(
+          children: [
+            Tooltip(
+              message: "设置",
+              child: InkWell(
+                onTap: onTapSetting,
+                borderRadius: BorderRadius.circular(12),
+                child: Stack(
+                  children: [
+                    // karing-v2：设置齿轮 24px 框、16px 图标（跟顶栏
+                    // 图标按钮同尺寸；原来 28px 框）。
+                    const SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: Icon(Icons.settings_outlined, size: 16),
+                    ),
+                    if (hasSettingBadge)
+                      Positioned(
+                        left: 5,
+                        top: 2,
+                        child: Container(
+                          width: 8,
+                          height: 8,
+                          decoration: const BoxDecoration(
+                            color: Colors.red,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ];
+  }
+
+
+  /// karing-v2：分组胶囊栏（aa 2026-12-09：工具栏位置可切换）。
+  /// 从 _buildTopBar 里抽出来，置顶栏模式放顶栏第二行、左侧栏模式
+  /// 放主区顶部，两边共用同一份。
+  Widget _buildPillsBar() {
+    final tableGroups = ServerManager.getConfig().items;
+    final tableGroupId = _tableGroupId.isEmpty
+        ? getCurrentGroupId()
+        : _tableGroupId;
+    final showPills = SettingManager.getConfig().ui.showDiversionGroup;
+    if (!showPills) {
+      return const SizedBox.shrink();
+    }
+    return GroupPillsBar(
+      groups: tableGroups,
+      currentGroupId: tableGroupId,
+      onSelectGroup: (gid) {
+        setState(() {
+          _tableGroupId = gid;
+        });
+      },
+      onGroupsChanged: () => setState(() {}),
+      // karing-v2：创建节点（aa 2026-12-07）：分组菜单“创建节点”
+      // 里选协议/剪贴板导入，转给表格去建节点并打开编辑框。
+      onCreateServer: (gid, type) {
+        _tableKey.currentState?.createServer(gid, type);
+      },
+      onPasteServersToGroup: (gid) {
+        _tableKey.currentState?.pasteServersToGroup(gid);
+      },
+    );
+  }
+
+  /// karing-v2：左侧工具栏（aa 2026-12-09：工具栏位置切到左侧栏）。
+  /// 品牌放顶、中间控件竖着叠（共用 _middleControlWidgets 的竖向版），
+  /// 控件太多时可上下拖动滚动；分组胶囊不在这里，留在主区顶部。
+  Widget _buildLeftToolbar(bool hasSettingBadge) {
+    // karing-v2：只为测延迟启动的服务不算已连接（aa 2026-12-09：
+    // 只有双击节点才连接，测延迟时图标不转、状态不显示已连接）。
+    final connected =
+        _state == FlutterVpnServiceState.connected &&
+        !Biz.isTestOnlyServiceStart;
+    // karing-v2：左侧栏 KA-V2 字缩小（aa 2026-12-09：原来 22 号字
+    // 在 64px 栏里放不下、折成“KA-”/“V2”两行；改 14 号、一行显示、
+    // 居中）。品牌图标已在上面，字只是辅助。
+    final titleStyle = TextStyle(
+      fontSize: ThemeDefine.scaledFontSize(14),
+      fontWeight: ThemeDefine.kFontWeightBody,
+      color: ThemeDefine.bodyTextColor(context),
+    );
+    return Container(
+      width: 64,
+      padding: const EdgeInsets.fromLTRB(8, 10, 8, 10),
+      decoration: BoxDecoration(
+        color: ThemeDefine.webToolbar(context),
+        border: Border(right: BorderSide(color: ThemeDefine.webBorder(context))),
+      ),
+      child: Column(
+        children: [
+          _BrandIcon(spinning: connected && _currentServer.tag.isNotEmpty),
+          const SizedBox(height: 4),
+          Text("KAV2", style: titleStyle, textAlign: TextAlign.center),
+          const SizedBox(height: 10),
+          Expanded(
+            child: SingleChildScrollView(
+              child: Column(
+                children: _middleControlWidgets(
+                  vertical: true,
+                  hasSettingBadge: hasSettingBadge,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTopBar(bool hasSettingBadge) {
+    // karing-v2：只为测延迟启动的服务不算已连接（aa 2026-12-09：
+    // 只有双击节点才连接，测延迟时图标不转、状态不显示已连接）。
+    final connected =
+        _state == FlutterVpnServiceState.connected &&
+        !Biz.isTestOnlyServiceStart;
+    // karing-v2：顶栏中间控件（视图切换起，到深色切换止）。右侧栏开关和
+    // 设置齿轮固定在顶栏最右、不参与横向滚动——之前它们排在可滚动 Row
+    // 的末尾，窗口一窄就被挤出可视区，用户以为被删了。
+    // 测延迟进行中时在按钮旁显示小转圈（之前表头栏里的转圈，栏删了后
+    // 指示也没了，这里补回来）。
+    List<Widget> buildMiddleControls() =>
+        _middleControlWidgets(hasSettingBadge: hasSettingBadge);
+
+    // karing-v2：分组胶囊单独一行，显示在置顶栏下面（之前跟顶栏挤在
+    // 同一行，窗口一窄就把后面的齿轮/右侧栏开关挤出可视区）。
+    // 胶囊栏抽成 _buildPillsBar，左侧栏模式也复用它。
+    final pills = _buildPillsBar();
+    final titleStyle = TextStyle(
+      fontSize: ThemeDefine.scaledFontSize(22),
+      fontWeight: ThemeDefine.kFontWeightBody,
+      color: ThemeDefine.bodyTextColor(context),
+    );
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: ThemeDefine.webToolbar(context),
+        border: Border(bottom: BorderSide(color: ThemeDefine.webBorder(context))),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // 第一行：置顶栏——品牌固定在左，中间控件靠右排，右侧栏开关和
+          // 设置齿轮固定在最右（不参与横向滚动），任何窗口宽度下都可见。
+          // 中间控件单独一个横向滚动区：内容不满时靠右贴着齿轮，窗口缩
+          // 窄内容超宽时可向左滚动，不会把齿轮挤出可视区、顶栏不换行。
+          Row(
+            children: [
+              _BrandIcon(
+                  spinning: connected && _currentServer.tag.isNotEmpty),
+              const SizedBox(width: 8),
+              Text("KAV2", style: titleStyle),
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    // karing-v2：顶栏滑条取消、改直接拖动工具栏（aa
+                    // 2026-12-09：滑条占地方又不好看）。Scrollbar
+                    // 整个去掉，底部给滑条留的 8px 空位也收掉；改
+                    // 用 ScrollConfiguration 让鼠标也能按住拖动横
+                    // 向滚动（默认只有触屏能拖、鼠标拖不动），按住
+                    // 工具栏空白处左右拖、图标跟着滑动；点图标还是
+                    // 点按，不冲突。
+                    return ScrollConfiguration(
+                      behavior: ScrollConfiguration.of(context).copyWith(
+                        dragDevices: {
+                          PointerDeviceKind.touch,
+                          PointerDeviceKind.mouse,
+                          PointerDeviceKind.trackpad,
+                          PointerDeviceKind.stylus,
+                        },
+                      ),
+                      child: SingleChildScrollView(
+                        controller: _topBarScrollController,
+                        scrollDirection: Axis.horizontal,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            minWidth: constraints.maxWidth,
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: buildMiddleControls(),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              // karing-v2：右侧栏开关和设置齿轮已移进中间控件滚动区
+              // （buildMiddleControls 末尾），这里不再单独放一份，
+              // 不然窄屏时它俩固定不动、还跟滚动区里的图标上下错位。
+            ],
+          ),
+          // 第二行：分组胶囊单独一行，在置顶栏下面显示。
+          if (SettingManager.getConfig().ui.showDiversionGroup) ...[
+            const SizedBox(height: 8),
+            pills,
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// karing-v2：顶栏用的图标按钮——图标 16px 不动、背景框 24px
+  /// （原来最小 28px，aa 2026-12-06 说图标间隔太宽）。
+  /// 注意：应用主题把 platform 写死成 TargetPlatform.iOS，
+  /// ThemeData 默认 materialTapTargetSize 就是 padded，IconButton
+  /// 会被 _InputPadding 强行撑到 48×48——之前只传 constraints
+  /// 改不掉它，图标之间才隔着 32px 空白。必须用 style 把
+  /// tapTargetSize 显式设成 shrinkWrap，按钮才真正是 24×24。
+  /// [color] 为空时用默认图标色，传了就用该色（视图切换
+  /// 用主题色标出当前激活的那个）。
+  Widget _topIconButton({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback? onPressed,
+    Color? color,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: IconButton(
+        icon: Icon(icon, size: 16, color: color),
+        padding: const EdgeInsets.all(4),
+        constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+        style: IconButton.styleFrom(
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        onPressed: onPressed,
+      ),
+    );
+  }
+
+  /// karing-v2：顶栏工具图标的背景框（aa 2026-12-08：图标都加背景框，
+  /// 框不能太大）。盒子贴着图标走：底色 webPanel、边框 webBorder、
+  /// 圆角 6，不加内边距；单个 24px 图标的盒子就是 26px（含边框），
+  /// 两个图标一组的盒子就是 50px 宽。组内图标紧挨着、不留空。
+  /// 竖排时（aa 2026-12-09：左侧栏里列表/九宫格、两个测速图标
+  /// 不要并排、全部竖着叠），盒子改成 Column、图标上下叠。
+  Widget _topIconBox({required List<Widget> children, bool vertical = false}) {
+    return Container(
+      decoration: BoxDecoration(
+        color: ThemeDefine.webPanel(context),
+        border: Border.all(color: ThemeDefine.webBorder(context)),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: vertical
+          ? Column(mainAxisSize: MainAxisSize.min, children: children)
+          : Row(mainAxisSize: MainAxisSize.min, children: children),
+    );
+  }
+
+  /// karing-v2：底部状态栏（网页版效果图）——本地端口 + 当前节点与延迟 +
+  /// 测当前节点延迟。点节点文字打开选节点页。
+  /// 注意：网页版是静态预览、没有连接开关；Flutter 是真实客户端，盾牌按钮
+  /// 是唯一启/停代理的入口（onTapToggle 只在这里调），删掉它用户就没法
+  /// 启动代理——所以保留，只按网页版收紧成 28px 紧凑按钮（有意的偏差）。
+  Widget _buildStatusBar() {
+    final tcontext = Translations.of(context);
+    // karing-v2：只为测延迟启动的服务不算已连接（aa 2026-12-09：
+    // 只有双击节点才连接，测延迟时状态栏不显示已连接/连接中）。
+    final working =
+        _working ||
+        (!Biz.isTestOnlyServiceStart &&
+            (_state == FlutterVpnServiceState.connecting ||
+                _state == FlutterVpnServiceState.disconnecting ||
+                _state == FlutterVpnServiceState.reasserting));
+    String stateTooltip = "";
+    if (working) {
+      stateTooltip = tcontext.meta.connecting;
+    } else if (_state == FlutterVpnServiceState.connected &&
+        !Biz.isTestOnlyServiceStart) {
+      stateTooltip = tcontext.meta.connected;
+    } else {
+      stateTooltip = tcontext.meta.disconnected;
+    }
+    // karing-v2：盾牌图标/颜色也按同一口径（aa 2026-12-09：只为测
+    // 延迟启动的服务不算已连接，盾牌也要显示红色断开态、不要绿盾）。
+    final connected =
+        _state == FlutterVpnServiceState.connected &&
+        !Biz.isTestOnlyServiceStart;
+    final ui = SettingManager.getConfig().ui;
+    final proxy = SettingManager.getConfig().proxy;
+    final (latencyText, latencyColor) =
+        ServerTableCard.latencyStyleOf(_currentServer.latency, context);
+    // karing-v2：状态栏延迟带 ms（表格/卡片只显示数字不带 ms）；
+    // -1 / — 不加 ms。
+    final latencySuffix = latencyText == "—" || latencyText == "-1"
+        ? latencyText
+        : "$latencyText ms";
+    final serverText = _currentServer.tag.isEmpty
+        ? "未选择节点"
+        : "[${_currentServer.getShowType()}] ${_currentServer.tag} "
+              "(${_currentServer.server}:${_currentServer.serverport})";
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+      // karing-v2：底部状态栏不要背景框（aa 2026-12-08 点名）。
+      // 去掉 webToolbar 底色和顶部边框线，状态栏与页面底色融为一体。
+      // 一行时左组靠左、右组靠右（Wrap spaceBetween，两端分布、
+      // 不居中）；窄屏折成两行时，每行只有一个组，spaceBetween 下
+      // 单组靠左，两行都靠左对齐。两行之间行距仍是 0，按钮仍是
+      // shrinkWrap 20px，两行文字之间约 2px。
+      // karing-v2：两栏中间隔开点、加一条分隔线（aa 2026-12-08）。
+      // Wrap 间距 8→16，两栏之间最少隔 16px；分隔线放在右组最前面、
+      // 跟着右组走（窄屏折行时线也在右组行首，不会单独飘到一行）。
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 16,
+        runSpacing: 0,
+        children: [
+          // 左组：盾牌 + 本地端口。
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+          Tooltip(
+            message: stateTooltip,
+            child: Semantics(
+              label: stateTooltip,
+              button: true,
+              enabled: !working,
+              toggled: connected,
+              child: IconButton(
+                tooltip: stateTooltip,
+                focusNode: _focusNodeSwitch,
+                iconSize: 20,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(
+                  minWidth: 28,
+                  minHeight: 20,
+                ),
+                // karing-v2：盾牌按钮也要 shrinkWrap（aa 2026-12-08：
+                // 底部栏两行间距收不下去）。只写 constraints 不够，
+                // IconButton 默认 tapTargetSize padded 会按 48px
+                // 垫高，行高就被撑回 28+；shrinkWrap 后才真正 20px，
+                // 两行文字之间只剩约 2px。
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: working
+                    ? null
+                    : () async {
+                        _working = true;
+                        await onTapToggle("switch");
+                        _working = false;
+                        setState(() {});
+                      },
+                icon: working
+                    ? RepaintBoundary(
+                        child: Rotation(
+                          child: Icon(
+                            CupertinoIcons.checkmark_shield,
+                            color: Colors.red,
+                          ),
+                        ),
+                      )
+                    : Icon(
+                        connected
+                            ? CupertinoIcons.checkmark_shield
+                            : CupertinoIcons.xmark_shield,
+                        color: connected ? Colors.green : Colors.red,
+                      ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            "本地:[socks:${proxy.socksLocalPort}] | [http:${proxy.httpLocalPort}]",
+            style: TextStyle(
+              fontSize: ThemeDefine.scaledFontSize(13),
+              fontWeight: ThemeDefine.kFontWeightSecondary,
+              color: ThemeDefine.webDim(context),
+            ),
+          ),
+            ],
+          ),
+          // 右组：当前节点/延迟 + 流量 + 闪电（首页显示开关都关时整组不显示）。
+          // karing-v2：右组改 Wrap（aa 2026-12-09：版面缩小时流量
+          // 要作为第三行显示、不是隐藏起来——原来是 Row，右组一宽、
+          // 流量就被挤出可视区；改 Wrap 后流量那一段（分隔线+文字）
+          // 是一个整体子项，窄了就整段换到下一行，不会被截掉）。
+          if (ui.showCurrentServer || ui.showLatency)
+            Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+          // karing-v2：两栏之间的分隔线（aa 2026-12-08）：1px 竖线、
+          // 高 20px、边框色，放在右组最前面，线后留 12px 再接节点文字。
+          Container(
+            width: 1,
+            height: 20,
+            color: ThemeDefine.webBorder(context),
+          ),
+          const SizedBox(width: 12),
+          // karing-v2：首页显示开关——当前节点/延迟（都关时整段不显示）。
+          InkWell(
+              onTap: () async {
+                await onTapServerSelect();
+              },
+              child: Text.rich(
+                TextSpan(
+                  children: [
+                    if (ui.showCurrentServer)
+                      TextSpan(
+                        text: serverText,
+                        style: TextStyle(
+                          color: ThemeDefine.bodyTextColor(context),
+                        ),
+                      ),
+                    if (ui.showLatency && _currentServer.tag.isNotEmpty)
+                      TextSpan(
+                        text: " 延迟：$latencySuffix",
+                        style: TextStyle(color: latencyColor),
+                      ),
+                  ],
+                ),
+                style: TextStyle(
+                  fontSize: ThemeDefine.scaledFontSize(13),
+                  fontWeight: ThemeDefine.kFontWeightBody,
+                ),
+              ),
+            ),
+          const SizedBox(width: 8),
+          // karing-v2：底部栏一行流量跑动（aa 2026-12-09：节点正常
+          // 才显示，proxy/direct 速度全在一行；节点不正常（延迟 -1/
+          // —）时不显示流量，延迟 -1 本来就显示在节点信息里）。流量
+          // 文字走 _statusTrafficNotifier，每秒更新只重建这一段。
+          ValueListenableBuilder<String>(
+            valueListenable: _statusTrafficNotifier,
+            builder: (context, traffic, _) {
+              final latencyOk = latencyText != "—" &&
+                  latencyText != "-1" &&
+                  latencyText.isNotEmpty;
+              if (!latencyOk || traffic.isEmpty) {
+                return const SizedBox.shrink();
+              }
+              return Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // karing-v2：延迟与流量之间也加一条分隔线（aa 2026-12-09：
+                  // 跟两栏之间的那条一样，1px 竖线、高 20px、边框色，
+                  // 线后留 12px 再接流量文字）。分隔线放在流量这段里，
+                  // 跟着流量一起换行，不会单独飘到一行。
+                  Container(
+                    width: 1,
+                    height: 20,
+                    color: ThemeDefine.webBorder(context),
+                  ),
+                  const SizedBox(width: 12),
+                  Text(
+                    traffic,
+                    style: TextStyle(
+                      fontSize: ThemeDefine.scaledFontSize(13),
+                      fontWeight: ThemeDefine.kFontWeightSecondary,
+                      color: ThemeDefine.webDim(context),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+              );
+            },
+          ),
+            Tooltip(
+              message: "测当前节点延迟",
+              child: IconButton(
+                icon: const Icon(Icons.bolt, size: 16),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(
+                  minWidth: 28,
+                  minHeight: 20,
+                ),
+                // karing-v2：闪电按钮也要 shrinkWrap，同盾牌按钮
+                // （默认 padded 会按 48px 垫高，行高撑回 28+）。
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () => _tableKey.currentState?.testCurrentServer(),
+              ),
+            ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// karing-v2：列表/九宫格切换（顶栏），选择记下来下次打开还是它。
+  void _setViewMode(bool isGrid) {
+    if (_isGridView == isGrid) {
+      return;
+    }
+    setState(() {
+      _isGridView = isGrid;
+    });
+    SettingManager.getConfig().ui.serverTableGridView = _isGridView;
+    SettingManager.save();
+  }
+
+  /// karing-v2：浅色/深色切换（顶栏）。深色用默认的深色青。
+  void _toggleTheme() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final next = isDark ? ThemeDefine.kThemeLight : ThemeDefine.kThemeDarkTeal;
+    if (next == SettingManager.getConfig().ui.theme) {
+      return;
+    }
+    SettingManager.getConfig().ui.theme = next;
+    SettingManager.save();
+    Provider.of<Themes>(context, listen: false).setTheme(next, true);
+    setState(() {});
+  }
+
+  /// karing-v2：代理模式切换（顶栏下拉），逻辑与原 OutboundModeCard 一致。
+  Future<void> _setOutboundMode(Mode mode) async {
+    final state = await VPNService.getState();
+    if (state == FlutterVpnServiceState.invalid ||
+        state == FlutterVpnServiceState.connected ||
+        state == FlutterVpnServiceState.disconnected) {
+      if (mode == proxyModeFromSetting()) {
+        return;
+      }
+      SettingManager.getConfig().setProxyMode(proxyModeName(mode));
+      SettingManager.save();
+      onOutboundModeChanged(mode);
+    }
+    setState(() {});
+  }
+
+  /// karing-v2：顶栏 TUN 开关，复用 TunCard 的完整逻辑。
+  Future<void> _onTunToggle(bool value) async {
+    await TunCard.setEnabled(context, value, onValueChanged: onTunChanged);
+  }
+
+  /// karing-v2：顶栏系统代理开关（原 SystemProxyCard 的开关逻辑）。
+  Future<void> _onSystemProxyToggle(bool value) async {
+    await VPNService.setSystemProxy(value);
+  }
+
+  /// karing-v2：右侧栏。
+  /// 三个标签必须一行显示不换行（Expanded + 单行省略 + 12 号字），
+  /// 右上角 × 关闭，内容只读现有通知器和当前节点数据，不新增逻辑。
+  Widget _buildRightPanel() {
+    final theme = Theme.of(context);
+    const tabs = ["信息", "当前代理", "当前连接"];
+    return Container(
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerLow,
+        border: Border(left: BorderSide(color: theme.dividerColor)),
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              for (int i = 0; i < tabs.length; i++)
+                Expanded(
+                  child: InkWell(
+                    onTap: () {
+                      setState(() {
+                        _rightTabIndex = i;
+                      });
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      decoration: BoxDecoration(
+                        border: Border(
+                          bottom: BorderSide(
+                            color: _rightTabIndex == i
+                                ? ThemeDefine.kColorGreenBright
+                                : Colors.transparent,
+                            width: 2,
+                          ),
+                        ),
+                      ),
+                      child: Text(
+                        tabs[i],
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ),
+                ),
+              IconButton(
+                icon: const Icon(Icons.close, size: 20),
+                tooltip: "关闭",
+                onPressed: () {
+                  setState(() {
+                    _showRightPanel = false;
+                  });
+                },
+              ),
+            ],
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.all(12),
+              children: _buildRightPanelBody(),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _buildRightPanelBody() {
+    if (_rightTabIndex == 1) {
+      // karing-v2：首页显示开关——当前节点/延迟。
+      final ui = SettingManager.getConfig().ui;
+      return [
+        if (ui.showCurrentServer) Text("当前节点：${_currentServer.tag}"),
+        if (ui.showCurrentServer) const SizedBox(height: 8),
+        if (ui.showLatency)
+          Text(
+            "延迟：${_currentServer.latency.isEmpty ? "—" : "${_currentServer.latency} ms"}",
+          ),
+        if (ui.showLatency) const SizedBox(height: 12),
+        ServerSelectCard(
+          server: _currentServer,
+          serverUrltest: _currentServerForUrltest,
+          onTap: () async {
+            await onTapServerSelect();
+          },
+        ),
+      ];
+    }
+    if (_rightTabIndex == 2) {
+      return [
+        _notifierText(_widgetOptions.connectionsInfo),
+        _notifierText(_widgetOptions.outletIpByCurrentSelectedInfo),
+      ];
+    }
+    return [
+      _notifierText(_widgetOptions.runtimeInfo),
+      _notifierText(_widgetOptions.memoryInfo),
+      _notifierText(_widgetOptions.connectionsInfo),
+    ];
+  }
+
+  Widget _notifierText(HomeWidgetCard1Options? options) {
+    if (options == null) {
+      return const SizedBox.shrink();
+    }
+    return ValueListenableBuilder<String>(
+      valueListenable: options.notifier,
+      builder: (context, value, _) {
+        if (value.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Text(value),
+        );
+      },
+    );
+  }
+
+  BoxDecoration? getBackgroundDecoration() {
+    var settingConfig = SettingManager.getConfig();
+    if (settingConfig.uiScreen.backgroundImageType ==
+        SettingConfigItemUIScreen.backgroundTypeDisable) {
+      return null;
+    }
+    if (settingConfig.uiScreen.backgroundImageType ==
+            SettingConfigItemUIScreen.backgroundTypeLocal &&
+        settingConfig.uiScreen.backgroundImageLocal.isNotEmpty) {
+      return BoxDecoration(
+        image: DecorationImage(
+          fit: BoxFit.fitHeight,
+          image: LocalImageProvider(
+            settingConfig.uiScreen.backgroundImageLocal,
+          ),
+        ),
+      );
+    }
+    if (settingConfig.uiScreen.backgroundImageType ==
+            SettingConfigItemUIScreen.backgroundTypeRemote &&
+        settingConfig.uiScreen.backgroundImageUrl.isNotEmpty &&
+        SettingConfigItemUIScreen.fastCachedImageConfigInited) {
+      final backgroundImageUrl = settingConfig.uiScreen.backgroundImageUrl;
+      if (_invalidBackgroundImageUrl == backgroundImageUrl) {
+        return null;
+      }
+      final tcontext = Translations.of(context);
+      return BoxDecoration(
+        image: DecorationImage(
+          fit: BoxFit.fitHeight,
+          image: FastCachedImageProvider(backgroundImageUrl),
+          onError: (Object error, StackTrace? stackTrace) {
+            Log.w(
+              "fast_cached_network_image background image: $backgroundImageUrl error:${error.toString()}",
+            );
+            _showNotifyWarningContent(
+              "${tcontext.SettingsScreen.backgroundImage}: ${error.toString()}",
+              ignorePaused: true,
+            );
+            unawaited(
+              FastCachedImageConfig.deleteCachedImage(
+                imageUrl: backgroundImageUrl,
+                showLog: false,
+              ),
+            );
+            if (_invalidBackgroundImageUrl == backgroundImageUrl || !mounted) {
+              return;
+            }
+            setState(() {
+              _invalidBackgroundImageUrl = backgroundImageUrl;
+            });
+          },
+        ),
+      );
+    }
+    return null;
+  }
+
+  KeyEventResult onKeyEvent(FocusNode node, KeyEvent event) {
+    //flutter\packages\flutter\lib\src\widgets\focus_traversal.dart  _findNextFocusInDirection
+    if (event is! KeyDownEvent) {
+      return KeyEventResult.ignored;
+    }
+    final focus = FocusScope.of(context).focusedChild;
+    if (event.logicalKey == LogicalKeyboardKey.contextMenu) {
+      var focus = _focusNodeSwitch;
+      focus.requestFocus();
+      return KeyEventResult.handled;
+    }
+
+    if (event.logicalKey == LogicalKeyboardKey.arrowDown ||
+        event.logicalKey == LogicalKeyboardKey.arrowUp) {
+      // karing-v2：控制器现挂在卡片内部滚动区上，切换列表/九宫格视图的
+      // 瞬间可能短暂未挂载，先判 hasClients，免得那一刻按键抛错。
+      if (!_scrollController.hasClients) {
+        return KeyEventResult.ignored;
+      }
+      if (focus != null) {
+        final key = _widgetOptions.focusToKeys[focus];
+        if (key != null) {
+          final BuildContext? currentContext = key.currentContext;
+          if (currentContext != null) {
+            final Size? size = currentContext.size;
+            if (size != null) {
+              final maxScroll =
+                  _scrollController.offset + size.height + 10.ap >
+                      _scrollController.position.maxScrollExtent
+                  ? _scrollController.position.maxScrollExtent
+                  : _scrollController.offset + size.height + 10.ap;
+              final minScroll =
+                  _scrollController.offset - size.height - 10.ap <
+                      _scrollController.position.minScrollExtent
+                  ? _scrollController.position.minScrollExtent
+                  : _scrollController.offset - size.height - 10.ap;
+              _scrollController.animateTo(
+                event.logicalKey == LogicalKeyboardKey.arrowDown
+                    ? maxScroll
+                    : minScroll,
+                duration: const Duration(milliseconds: 50),
+                curve: Curves.easeOut,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    return KeyEventResult.ignored;
+  }
+
+  String getCurrentGroupId() {
+    String groupid = _currentServer.groupid;
+    if (groupid == ServerManager.getUrltestGroupId()) {
+      List<ServerConfigGroupItem> items = ServerManager.getConfig().items;
+
+      if (_currentServerForUrltest.now.isNotEmpty) {
+        String newGroupId = "";
+        for (var item in items) {
+          if (!item.enable) {
+            continue;
+          }
+          for (var server in item.servers) {
+            if (server.tag == _currentServerForUrltest.now) {
+              newGroupId = item.groupid;
+              break;
+            }
+          }
+          if (newGroupId.isNotEmpty) {
+            groupid = newGroupId;
+            break;
+          }
+        }
+      } else if (items.length == 1) {
+        groupid = items[0].groupid;
+      }
+    }
+    return groupid;
+  }
+
+  void _showNotify() {
+    if (AppLifecycleStateNofity.isPaused()) {
+      return;
+    }
+    List<Notice> notices = NoticeManager.getNotices();
+    NoticeItem? noticeItem;
+    for (var notice in notices) {
+      noticeItem = notice.getFirstUnread();
+      if (noticeItem != null) {
+        break;
+      }
+    }
+    if (noticeItem == null) {
+      return;
+    }
+
+    final tcontext = Translations.of(context);
+    InAppNotifications.show(
+      title: tcontext.meta.notice,
+      duration: const Duration(seconds: 60),
+      description: noticeItem.title,
+      onTap: () {
+        onTapNotice(noticeItem!);
+      },
+    );
+  }
+
+  void _showNotifyContent(String content, {bool ignorePaused = false}) {
+    if (AppLifecycleStateNofity.isPaused() && !ignorePaused) {
+      return;
+    }
+
+    final tcontext = Translations.of(context);
+    InAppNotifications.show(
+      title: tcontext.meta.tips,
+      duration: const Duration(seconds: 3),
+      description: content,
+      onTap: () {
+        InAppNotifications.dismiss();
+      },
+    );
+  }
+
+  void _showNotifyWarningContent(String content, {bool ignorePaused = false}) {
+    if (AppLifecycleStateNofity.isPaused() && !ignorePaused) {
+      return;
+    }
+
+    final tcontext = Translations.of(context);
+    InAppNotifications.show(
+      title: tcontext.meta.tips,
+      duration: const Duration(seconds: 3),
+      leading: const Icon(Icons.warning, color: Colors.yellow, size: 50),
+      description: content,
+      onTap: () {
+        InAppNotifications.dismiss();
+      },
+    );
+  }
+}
+
+/// karing-v2：顶栏品牌图标（4 号图标 + 离子圈）。
+/// 离子圈只在代理开启且有节点生效时转动（网页版效果图），平时静止。
+class _BrandIcon extends StatefulWidget {
+  const _BrandIcon({required this.spinning});
+
+  final bool spinning;
+
+  @override
+  State<_BrandIcon> createState() => _BrandIconState();
+}
+
+class _BrandIconState extends State<_BrandIcon>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    duration: const Duration(seconds: 7),
+    vsync: this,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.spinning) {
+      _controller.repeat();
+    }
+  }
+
+  @override
+  void didUpdateWidget(_BrandIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.spinning && !_controller.isAnimating) {
+      _controller.repeat();
+    } else if (!widget.spinning && _controller.isAnimating) {
+      _controller.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // karing-v2：品牌图标改小（之前外框 44、核心 34，顶栏里显得太大）。
+    return SizedBox(
+      width: 32,
+      height: 32,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          RotationTransition(
+            turns: _controller,
+            child: CustomPaint(
+              size: const Size(32, 32),
+              painter: _IonRingPainter(),
+            ),
+          ),
+          // karing-v2：4 号图标（地球+K，深绿底）直接用代码画，不读
+          // assets 里的 app_icon_128.png——那张图是二进制、推不上 GitHub，
+          // CI 打出来的包里还是旧紫蓝图标，顶栏一直显示旧图。
+          const BrandIconCore(),
+        ],
+      ),
+    );
+  }
+}
+
+/// karing-v2：模式地球图标（aa 2026-12-09：规则模式图标统一用预览图里
+/// 的网格地球图标 Icons.public；代理未启用蓝色、启用绿色并转动）。
+/// 停转时复位到 0 度，避免地球图标停在倾斜角度。
+class _ModeGlobeIcon extends StatefulWidget {
+  const _ModeGlobeIcon({required this.spinning, required this.color});
+
+  final bool spinning;
+  final Color color;
+
+  @override
+  State<_ModeGlobeIcon> createState() => _ModeGlobeIconState();
+}
+
+class _ModeGlobeIconState extends State<_ModeGlobeIcon>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    duration: const Duration(seconds: 3),
+    vsync: this,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.spinning) {
+      _controller.repeat();
+    }
+  }
+
+  @override
+  void didUpdateWidget(_ModeGlobeIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.spinning && !_controller.isAnimating) {
+      _controller.repeat();
+    } else if (!widget.spinning && _controller.isAnimating) {
+      _controller.reset();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RotationTransition(
+      turns: _controller,
+      child: Icon(Icons.public, size: 18, color: widget.color),
+    );
+  }
+}
+
+/// karing-v2：离子圈——一圈轨道圆 + 五边形连线 + 5 个小圆点（网页版效果图）。
+class _IonRingPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final radius = size.width / 2 - 3;
+    final orbitPaint = Paint()
+      ..color = Colors.green.withAlpha(90)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    canvas.drawCircle(center, radius, orbitPaint);
+    final dotPaint = Paint()..color = ThemeDefine.kColorGreenBright;
+    // 五边形连线：把 5 个小圆点按顺序连起来。
+    final linePaint = Paint()
+      ..color = Colors.green.withAlpha(120)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    final points = <Offset>[];
+    for (int i = 0; i < 5; i++) {
+      final angle = (i / 5) * 2 * pi - pi / 2;
+      points.add(center + Offset(cos(angle) * radius, sin(angle) * radius));
+    }
+    final path = Path()..moveTo(points[0].dx, points[0].dy);
+    for (int i = 1; i < 5; i++) {
+      path.lineTo(points[i].dx, points[i].dy);
+    }
+    path.close();
+    canvas.drawPath(path, linePaint);
+    for (final pos in points) {
+      canvas.drawCircle(pos, 2.2, dotPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+/// karing-v2：顶栏用的紧凑开关（代理/TUN），直接读真实状态，不经过首页卡片。
+class _TopBarSwitch extends StatefulWidget {
+  const _TopBarSwitch({
+    required this.label,
+    required this.getValue,
+    required this.onChanged,
+    this.pollOnWindows = false,
+    this.onLabelTap,
+    this.vertical = false,
+  });
+
+  final String label;
+  final Future<bool> Function() getValue;
+  final Future<void> Function(bool value) onChanged;
+  final bool pollOnWindows;
+  final void Function()? onLabelTap;
+  // karing-v2：竖排（aa 2026-12-09：左侧栏里标签和开关各占一行、
+  // 不并排）。默认 false（置顶栏横排不变）。
+  final bool vertical;
+
+  @override
+  State<_TopBarSwitch> createState() => _TopBarSwitchState();
+}
+
+class _TopBarSwitchState extends State<_TopBarSwitch> {
+  bool _value = false;
+  bool _loaded = false;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+    // karing-v2：Windows 上系统代理可能被外部改掉，每秒轮询一次保持同步
+    // （与原 SystemProxyCard 的做法一致）。
+    if (widget.pollOnWindows && Platform.isWindows) {
+      _timer = Timer.periodic(const Duration(seconds: 1), (_) => _refresh());
+    }
+  }
+
+  Future<void> _refresh() async {
+    final value = await widget.getValue();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _value = value;
+      _loaded = true;
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final labelWidget = InkWell(
+      onTap: widget.onLabelTap,
+      borderRadius: BorderRadius.circular(4),
+      child: Text(widget.label, style: const TextStyle(fontSize: 13)),
+    );
+    // karing-v2：开关改成手绘迷你开关（原来 Switch.adaptive +
+    // Transform.scale(0.7) 是错的：M3 原生开关布局约 60×48、轨道
+    // 51×31，0.7 缩放后视觉仍约 42×34，塞在 26×20 的盒子里向左右
+    // 各溢出约 8px——Transform 只缩放绘制、不裁剪，溢出的开关就盖
+    // 住了左边的“代理/TUN”文字和右边的控件，这就是重叠的根因；之前
+    // 注释写的“默认 36×20、缩放后 25×14”是错的）。
+    // 迷你开关轨道 26×13，高度和 13px 标签字同高；点按区 30×20，
+    // 视觉本身不溢出；开是主题绿、关是灰。
+    final switchWidget = _MiniSwitch(
+      value: _value,
+      enabled: _loaded,
+      onChanged: (value) async {
+        await widget.onChanged(value);
+        await _refresh();
+      },
+    );
+    // karing-v2：竖排时标签在上、开关在下，各占一行、居中
+    // （aa 2026-12-09：左侧栏里代理/TUN 标签和开关不要并排）。
+    if (widget.vertical) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          labelWidget,
+          const SizedBox(height: 2),
+          switchWidget,
+        ],
+      );
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        labelWidget,
+        const SizedBox(width: 4),
+        switchWidget,
+      ],
+    );
+  }
+}
+
+/// karing-v2：顶栏用的迷你开关——轨道 26×13（和 13px 标签字同高），
+/// 白色圆点滑块，140ms 滑动动画；开是主题绿、关是灰。
+/// 点按区 30×20（比视觉大一圈、好点中），视觉本身不溢出、不盖文字。
+class _MiniSwitch extends StatelessWidget {
+  const _MiniSwitch({
+    required this.value,
+    required this.enabled,
+    required this.onChanged,
+  });
+
+  final bool value;
+  final bool enabled;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = ThemeDefine.accentColor(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final offColor = isDark ? Colors.white24 : Colors.black26;
+    return Opacity(
+      opacity: enabled ? 1.0 : 0.5,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: enabled ? () => onChanged(!value) : null,
+        child: SizedBox(
+          width: 30,
+          height: 20,
+          child: Center(
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 140),
+              width: 26,
+              height: 13,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(7),
+                color: value ? accent : offColor,
+              ),
+              child: Stack(
+                children: [
+                  AnimatedAlign(
+                    duration: const Duration(milliseconds: 140),
+                    alignment: value
+                        ? Alignment.centerRight
+                        : Alignment.centerLeft,
+                    child: Container(
+                      width: 9,
+                      height: 9,
+                      margin: const EdgeInsets.symmetric(horizontal: 2),
+                      decoration: const BoxDecoration(
+                        color: Colors.white,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

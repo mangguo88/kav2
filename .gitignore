@@ -63,7 +63,6 @@ app.*.map.json
 /bind/linux/core
 ios/karingWidget/VpnServiceHandler.swift
 /.idea/workspace.xml
-/lib/app/private
 /android/app/build
 /.sentry-native
 /dist/ios
