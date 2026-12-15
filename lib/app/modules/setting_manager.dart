@@ -880,10 +880,8 @@ class SettingConfigItemTUN {
   }
 
   static bool getTun() {
-    if (Platform.isWindows) {
-      return false;
-    }
-    return true;
+    // karing-v2: TUN 默认关闭（aa 2026-12-12），所有平台一致。
+    return false;
   }
 
   static String getStack() {
@@ -1481,6 +1479,9 @@ class SettingConfigItemProxy {
   int controlPort = controlPortDefault;
   int clusterPort = clusterPortDefault;
   bool autoSetSystemProxy = getAutoSetSystemProxyDefault();
+  // Proxy switch intent, separate from TUN and from system proxy:
+  // on = proxy core service wanted. Core runs while proxy or TUN is on.
+  bool proxySwitchOn = false;
   bool bypassSystemProxy = true;
   List<String> systemProxyBypassDomain = proxyBypassDoaminsDefault.toList();
   bool disconnectWhenQuit = getDisconnectWhenQuitDefault();
@@ -1542,6 +1543,7 @@ class SettingConfigItemProxy {
     'control_port': controlPort,
     'cluster_port': clusterPort,
     'auto_set_system_proxy': autoSetSystemProxy,
+    'proxy_switch_on': proxySwitchOn,
     'bypass_system_proxy': bypassSystemProxy,
     'system_proxy_bypass_domain': systemProxyBypassDomain,
     'disconnect_when_quit': disconnectWhenQuit,
@@ -1595,6 +1597,7 @@ class SettingConfigItemProxy {
     }
     autoSetSystemProxy =
         map["auto_set_system_proxy"] ?? getAutoSetSystemProxyDefault();
+    proxySwitchOn = map["proxy_switch_on"] ?? false;
     bypassSystemProxy = map["bypass_system_proxy"] ?? true;
     systemProxyBypassDomain = ConvertUtils.getListStringFromDynamic(
       map["system_proxy_bypass_domain"],
@@ -1988,6 +1991,8 @@ class SettingConfig {
   ];
   static const List<String> kUrlTestList = [
     "https://www.gstatic.com/generate_204",
+    // karing-v2：补 v2rayN 真连接测试地址（aa 2026-12-14）。
+    "https://www.google.com/generate_204",
     "http://www.msftconnecttest.com/connecttest.txt",
     "http://cp.cloudflare.com/generate_204",
     "https://checkip.amazonaws.com",
@@ -2092,6 +2097,7 @@ class SettingConfig {
   List<String> urlTestList = [];
   String urlTest = kUrlTestList[0];
   int urlTestTimeout = 15;
+  bool urlTestAutoPick = false;
   int latencyCheckConcurrency = maxLatencyCheckConcurrency();
   bool latencyCheckResoveIP = false;
 
@@ -2147,6 +2153,7 @@ class SettingConfig {
     'url_test_list': urlTestList,
     'url_test_timeout': urlTestTimeout,
     'url_test': urlTest,
+    'url_test_auto_pick': urlTestAutoPick,
     'latency_check_concurrency': latencyCheckConcurrency,
     'latency_check_resolve_ip': latencyCheckResoveIP,
     'auto_update_channel': autoUpdateChannel,
@@ -2317,6 +2324,7 @@ class SettingConfig {
       [],
     )!;
     urlTestTimeout = map["url_test_timeout"] ?? 15;
+    urlTestAutoPick = map["url_test_auto_pick"] ?? false;
     if (urlTestTimeout < 1) {
       urlTestTimeout = 1;
     }
@@ -2325,7 +2333,16 @@ class SettingConfig {
     }
 
     urlTest = map["url_test"] ?? "";
-    if (urlTest.isEmpty) {
+    // karing-v2：小米/vivo/华为/苹果测延迟地址已取消（aa 2026-12-14），
+    // 当前正选着其中一个的，更新后自动切回默认地址。
+    const removedUrlTests = {
+      "http://connect.rom.miui.com/generate_204",
+      "http://wifi.vivo.com.cn/generate_204",
+      "http://connectivitycheck.platform.hicloud.com/generate_204",
+      "http://captive.apple.com/hotspot-detect.html",
+      "https://www.apple.com/library/test/success.html",
+    };
+    if (urlTest.isEmpty || removedUrlTests.contains(urlTest)) {
       urlTest = kUrlTestList[0];
     }
     latencyCheckConcurrency =
@@ -2399,11 +2416,7 @@ class SettingManager {
   static Future<void> init({bool fromBackupRestore = false}) async {
     _fileSaver.setSavePath(await PathUtils.settingFilePath());
     await load();
-    if (fromBackupRestore) {
-      if (!Platform.isWindows) {
-        _config.tun.enable = true;
-      }
-    }
+    // karing-v2: 恢复备份后也不强制开 TUN（默认关闭，aa 2026-12-12）。
 
     bool needSave = await parseConfig();
     if (needSave) {

@@ -17,6 +17,7 @@ import 'package:kav2/app/utils/clash_api.dart';
 import 'package:kav2/app/utils/path_utils.dart';
 import 'package:kav2/app/utils/platform_utils.dart';
 import 'package:kav2/app/utils/policy_group_utils.dart';
+import 'package:kav2/app/runtime/return_result.dart';
 import 'package:kav2/app/utils/proxy_conf_utils.dart';
 import 'package:kav2/app/utils/region_flag_utils.dart';
 import 'package:kav2/app/utils/singbox_config_builder.dart';
@@ -2207,9 +2208,11 @@ class _GroupPillsBarState extends State<GroupPillsBar> {
     final overlay =
         Overlay.of(context).context.findRenderObject() as RenderBox;
     final position = RelativeRect.fromRect(
+      // karing-v2: menu at group's right-below, not covering it
+      // (aa 2026-12-13).
       Rect.fromLTWH(
-        _groupTapPosition.dx,
-        _groupTapPosition.dy,
+        _groupTapPosition.dx + 40,
+        _groupTapPosition.dy + 30,
         1,
         1,
       ),
@@ -2243,19 +2246,6 @@ class _GroupPillsBarState extends State<GroupPillsBar> {
             height: menuItemHeight,
             child: const Text("编辑"),
           ),
-        // karing-v2：本分组隐藏 -1 节点（aa 2026-12-07：分组菜单里按
-        // 分组开关，只影响本分组；aa 2026-12-08：改名“隐藏-1节点”，
-        // 文字靠左对齐）。不用 CheckedPopupMenuItem——它左边会留一
-        // 块打勾区，把这行文字顶到比别的行靠右、对不齐；改成普通项，
-        // 开启时在文字后面加 ✓，所有行文字都从同一位置开始。
-        if (!isAll)
-          PopupMenuItem(
-            value: "hideInvalid",
-            height: menuItemHeight,
-            child: Text(
-              "隐藏-1节点${(group?.hideInvalidServer ?? false) ? " ✓" : ""}",
-            ),
-          ),
         // karing-v2：新建分组（只在“所有”里；本地/订阅分组的菜单
         // 不再放全局操作）。
         if (isAll) const PopupMenuItem(value: "create", child: Text("新建分组")),
@@ -2274,6 +2264,26 @@ class _GroupPillsBarState extends State<GroupPillsBar> {
           height: menuItemHeight,
           child: const Text("创建节点"),
         ),
+        // karing-v2: test this group's latency from group menu
+        // (aa 2026-12-13, Android double-tap and Windows right-click).
+        PopupMenuItem(
+          value: "testLatency",
+          height: menuItemHeight,
+          child: const Text("测试延迟"),
+        ),
+        // karing-v2：本分组隐藏 -1 节点（aa 2026-12-07：分组菜单里按
+        // 分组开关，只影响本分组；aa 2026-12-08：改名“隐藏-1节点”，
+        // 文字靠左对齐）。不用 CheckedPopupMenuItem——它左边会留一
+        // 块打勾区，把这行文字顶到比别的行靠右、对不齐；改成普通项，
+        // 开启时在文字后面加 ✓，所有行文字都从同一位置开始。
+        if (!isAll)
+          PopupMenuItem(
+            value: "hideInvalid",
+            height: menuItemHeight,
+            child: Text(
+              "隐藏-1节点${(group?.hideInvalidServer ?? false) ? " ✓" : ""}",
+            ),
+          ),
         if (!isBuiltin && !isAll)
           PopupMenuItem(
             value: "delete",
@@ -2304,6 +2314,76 @@ class _GroupPillsBarState extends State<GroupPillsBar> {
       case "createServer":
         await _showCreateServerMenu(createGroupId);
         break;
+      case "testLatency":
+        await _testGroupLatency(groupid);
+        break;
+    }
+  }
+
+  // karing-v2: test this group's latency from the group menu
+  // (aa 2026-12-13, Android double-tap and Windows right-click).
+  Future<void> _testGroupLatency(String groupid) async {
+    final wasStarted = await VPNService.getStarted();
+    if (!wasStarted) {
+      Biz.isTestOnlyServiceStart = true;
+    }
+    final ok = await Biz.startOrRestartIfDirtyVPN(context, "GroupPillsBar");
+    if (!ok || !mounted) {
+      if (!wasStarted) {
+        Biz.isTestOnlyServiceStart = false;
+      }
+      return;
+    }
+    if (!wasStarted) {
+      await VPNService.setSystemProxy(false);
+    }
+    final groups = groupid == ThemeDefine.kAllGroupsId
+        ? ServerManager.getConfig().items
+        : [ServerManager.getByGroupId(groupid)].nonNulls.toList();
+    for (final group in groups) {
+      for (final server in group.servers) {
+        server.latency = "";
+      }
+    }
+    // Wait until the service is really running before queueing.
+    var started = false;
+    for (int i = 0; i < 25 && !started; i++) {
+      started = await VPNService.getStarted();
+      if (!started) {
+        await Future.delayed(const Duration(milliseconds: 200));
+      }
+    }
+    ReturnResultError? err;
+    var testedAny = false;
+    for (final group in groups) {
+      if (group.groupid.startsWith(PolicyGroups.kServerGroupIdPrefix) ||
+          group.servers.isEmpty ||
+          !group.enable) {
+        continue;
+      }
+      err = await ServerManager.testOutboundLatencyForGroup(group.groupid);
+      if (err == null) {
+        testedAny = true;
+      }
+    }
+    if (testedAny) {
+      err = null;
+    }
+    if (!mounted) {
+      return;
+    }
+    if (err != null) {
+      if (Biz.isTestOnlyServiceStart) {
+        Biz.isTestOnlyServiceStart = false;
+        VPNService.stop();
+      }
+      DialogUtils.showAlertDialog(
+        context,
+        err.message,
+        showCopy: true,
+        showFAQ: true,
+        withVersion: true,
+      );
     }
   }
 
@@ -2636,14 +2716,24 @@ class _GroupPillsBarState extends State<GroupPillsBar> {
         _groupTapPosition = details.globalPosition;
       },
       onSecondaryTap: () => _showGroupMenu(groupid),
-      borderRadius: BorderRadius.circular(999),
+      // karing-v2：安卓双击分组弹功能弹窗（aa 2026-12-12）：安卓没有
+      // 右键，双击胶囊弹与桌面右键相同的分组菜单。只在安卓挂双击，
+      // 桌面单击不被双击等待拖慢。双击的第一下会先切到该分组，
+      // 第二下弹菜单，菜单操作的就是这个分组。
+      onTapDown: Platform.isAndroid
+          ? (details) {
+              _groupTapPosition = details.globalPosition;
+            }
+          : null,
+      onDoubleTap: Platform.isAndroid ? () => _showGroupMenu(groupid) : null,
+      borderRadius: BorderRadius.circular(4),
       child: Container(
         constraints: const BoxConstraints(minHeight: 26),
         margin: const EdgeInsets.only(right: 6),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
         decoration: BoxDecoration(
           color: selected ? accent : ThemeDefine.webPanel(context),
-          borderRadius: BorderRadius.circular(999),
+          borderRadius: BorderRadius.circular(4),
           border: Border.all(
             color: selected ? accent : ThemeDefine.webBorder(context),
           ),
@@ -2702,38 +2792,12 @@ class _GroupPillsBarState extends State<GroupPillsBar> {
           _pill("所有 ($allCount)", ThemeDefine.kAllGroupsId, isAll: true),
         ),
         for (final groupid in _groupOrder)
-          _groupDropTarget(
-            groupid,
-            Draggable<String>(
-              key: ValueKey("group-$groupid"),
-              data: groupid,
-              // karing-v2：拖动时原位留一个半透明的胶囊占位，布局
-              // 不跳；跟着鼠标走的是 feedback 里的胶囊。
-              childWhenDragging: Opacity(
-                opacity: 0.4,
-                child: _pill(
-                  "${_groupRemark(groupid)}[${_groupCount(groupid)}]",
-                  groupid,
-                ),
-              ),
-              feedback: Material(
-                color: Colors.transparent,
-                child: _pill(
-                  "${_groupRemark(groupid)}[${_groupCount(groupid)}]",
-                  groupid,
-                ),
-              ),
-              child: _pill(
-                "${_groupRemark(groupid)}[${_groupCount(groupid)}]",
-                groupid,
-              ),
-            ),
-          ),
+          _groupDropTarget(groupid, _groupDraggable(groupid)),
         Tooltip(
           message: "新建分组",
           child: InkWell(
             onTap: _createGroup,
-            borderRadius: BorderRadius.circular(999),
+            borderRadius: BorderRadius.circular(4),
             child: Container(
               // karing-v2：加号定死 32x26（原来只写 minWidth/minHeight
               // 又带 alignment: center，在 Wrap 里会撑满整行宽、
@@ -2745,7 +2809,7 @@ class _GroupPillsBarState extends State<GroupPillsBar> {
                 // karing-v2：“+”新建分组默认绿色底、白加号，跟激活的
                 // “所有”胶囊同色（aa 2026-12-06 定）。
                 color: accent,
-                borderRadius: BorderRadius.circular(999),
+                borderRadius: BorderRadius.circular(4),
                 border: Border.all(color: accent),
               ),
               alignment: Alignment.center,
@@ -2764,12 +2828,49 @@ class _GroupPillsBarState extends State<GroupPillsBar> {
     );
   }
 
+  /// karing-v2：分组胶囊拖动排序（aa 2026-12-12 安卓长按拖）：桌面
+  /// 鼠标按住直接拖（Draggable）；安卓手指长按才拖起
+  /// （LongPressDraggable），不然单击切换、双击弹菜单、横滑都会
+  /// 跟立即拖打架。拖动时原位留半透明胶囊占位，布局不跳。
+  Widget _groupDraggable(String groupid) {
+    final label = "${_groupRemark(groupid)}[${_groupCount(groupid)}]";
+    final childWhenDragging = Opacity(
+      opacity: 0.4,
+      child: _pill(label, groupid),
+    );
+    final feedback = Material(
+      color: Colors.transparent,
+      child: Transform.scale(scale: 1.08, child: _pill(label, groupid)),
+    );
+    final child = _pill(label, groupid);
+    if (Platform.isAndroid) {
+      return LongPressDraggable<String>(
+        key: ValueKey("group-$groupid"),
+        data: groupid,
+        childWhenDragging: childWhenDragging,
+        feedback: feedback,
+        child: child,
+      );
+    }
+    return Draggable<String>(
+      key: ValueKey("group-$groupid"),
+      data: groupid,
+      childWhenDragging: childWhenDragging,
+      feedback: feedback,
+      child: child,
+    );
+  }
+
   /// karing-v2：分组胶囊的拖放落点。拖一个分组到另一个胶囊上，就插
   /// 到那个胶囊前面；拖到“所有”上插到最前面（第一个分组）。“所有”
   /// 不可拖，也不能往自己身上放。
   Widget _groupDropTarget(String targetGroupId, Widget child) {
     return DragTarget<String>(
-      builder: (context, candidateData, rejectedData) => child,
+      // karing-v2：拖到落点胶囊上时它放大一点，提示松手会插到它前面。
+      builder: (context, candidateData, rejectedData) =>
+          candidateData.isEmpty
+              ? child
+              : Transform.scale(scale: 1.12, child: child),
       onWillAcceptWithDetails: (details) {
         final dragged = details.data;
         return dragged != ThemeDefine.kAllGroupsId &&
@@ -3041,7 +3142,7 @@ class ServerTableCardState extends State<ServerTableCard> {
   // 略号截断、可以再拖宽；用户拖过的列宽存配置里，不走这组默认值）。
   static const List<(String, String, double)> _columns = [
     ("index", "数列", 40),
-    ("type", "类型", 56),
+    ("type", "类型", 90),
     ("alias", "别名", 120),
     ("address", "地址", 140),
     ("port", "端口", 64),
@@ -3119,6 +3220,42 @@ class ServerTableCardState extends State<ServerTableCard> {
     }
   }
 
+  // karing-v2: before every latency test, clear old results and make
+  // sure the service is really running (aa 2026-12-13: second test
+  // showed "service is not running"). Wait for connected state, and
+  // restart once if it never came up.
+  Future<bool> _ensureServiceForTest() async {
+    for (int i = 0; i < 25; i++) {
+      if (await VPNService.getStarted()) {
+        return true;
+      }
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard");
+    if (ok) {
+      await ServerManager.autoPickUrlTest();
+    }
+    if (!ok) {
+      return false;
+    }
+    for (int i = 0; i < 25; i++) {
+      if (await VPNService.getStarted()) {
+        return true;
+      }
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    return await VPNService.getStarted();
+  }
+
+  void _clearLatency(Iterable<ProxyConfig> servers) {
+    for (final server in servers) {
+      server.latency = "";
+    }
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
   /// karing-v2：顶栏/状态栏调测延迟的公开入口（首页经 GlobalKey 调用）。
   Future<void> testAll() => _testAll();
 
@@ -3161,7 +3298,7 @@ class ServerTableCardState extends State<ServerTableCard> {
         if (decoded is Map) {
           decoded.forEach((key, value) {
             if (key is String && value is num && _widths.containsKey(key)) {
-              _widths[key] = value.toDouble().clamp(44.0, 420.0);
+              _widths[key] = value.toDouble().clamp(key == "type" ? 90.0 : 44.0, 420.0);
             }
           });
         }
@@ -3374,6 +3511,9 @@ class ServerTableCardState extends State<ServerTableCard> {
       Biz.isTestOnlyServiceStart = true;
     }
     final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard");
+    if (ok) {
+      await ServerManager.autoPickUrlTest();
+    }
     if (!ok || !mounted) {
       if (!wasStarted) {
         Biz.isTestOnlyServiceStart = false;
@@ -3382,6 +3522,11 @@ class ServerTableCardState extends State<ServerTableCard> {
     }
     if (!wasStarted) {
       await VPNService.setSystemProxy(false);
+    }
+    _clearLatency([server]);
+    if (!await _ensureServiceForTest()) {
+      _stopTestOnlyService();
+      return;
     }
     setState(() {
       _testingTag = server.tag;
@@ -3420,6 +3565,9 @@ class ServerTableCardState extends State<ServerTableCard> {
       Biz.isTestOnlyServiceStart = true;
     }
     final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard");
+    if (ok) {
+      await ServerManager.autoPickUrlTest();
+    }
     if (!ok || !mounted) {
       if (!wasStarted) {
         Biz.isTestOnlyServiceStart = false;
@@ -3435,6 +3583,13 @@ class ServerTableCardState extends State<ServerTableCard> {
     // karing-v2：并行排队各分组，收集立即失败的错误；全部失败时没有
     // 测试事件能把转圈翻回来，这里显式复位并提示。至少一组排队成功时，
     // onEventTestLatency 回调会把测试状态翻回来。
+    _clearLatency(
+      ServerManager.getConfig().items.expand((g) => g.servers),
+    );
+    if (!await _ensureServiceForTest()) {
+      _stopTestOnlyService();
+      return;
+    }
     final results = await Future.wait(
       ServerManager.getConfig().items.map(
         (group) => ServerManager.testOutboundLatencyForGroup(group.groupid),
@@ -3472,6 +3627,9 @@ class ServerTableCardState extends State<ServerTableCard> {
       Biz.isTestOnlyServiceStart = true;
     }
     final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard");
+    if (ok) {
+      await ServerManager.autoPickUrlTest();
+    }
     if (!ok || !mounted) {
       if (!wasStarted) {
         Biz.isTestOnlyServiceStart = false;
@@ -3484,9 +3642,34 @@ class ServerTableCardState extends State<ServerTableCard> {
     setState(() {
       _setTestingAll(true);
     });
-    final err = await ServerManager.testOutboundLatencyForGroup(
-      widget.currentGroupId,
-    );
+    _clearLatency(_orderedServers);
+    if (!await _ensureServiceForTest()) {
+      _stopTestOnlyService();
+      return;
+    }
+    ReturnResultError? err;
+    if (widget.currentGroupId == ThemeDefine.kAllGroupsId) {
+      // karing-v2: "all" page tests every group (aa 2026-12-13 invalid group).
+      var testedAny = false;
+      for (final item in ServerManager.getConfig().items) {
+        if (item.groupid.startsWith(PolicyGroups.kServerGroupIdPrefix) ||
+            item.servers.isEmpty ||
+            !item.enable) {
+          continue;
+        }
+        err = await ServerManager.testOutboundLatencyForGroup(item.groupid);
+        if (err == null) {
+          testedAny = true;
+        }
+      }
+      if (testedAny) {
+        err = null;
+      }
+    } else {
+      err = await ServerManager.testOutboundLatencyForGroup(
+        widget.currentGroupId,
+      );
+    }
     if (!mounted) {
       return;
     }
@@ -4553,23 +4736,35 @@ class ServerTableCardState extends State<ServerTableCard> {
   /// karing-v2：框选/多选后右键点的是已选中的行，弹批量菜单：复制
   /// 选中节点链接（就是分享链接）/ 删除选中节点 / 移动到分组；
   /// 右键点的是没选中的行，还是单节点菜单。
-  Future<void> _showRowMenu(ProxyConfig server) async {
-    if (_multiSelectedTags.isNotEmpty &&
+  Future<void> _showRowMenu(ProxyConfig server, {bool forceSingle = false}) async {
+    if (!forceSingle &&
+        _multiSelectedTags.isNotEmpty &&
         _multiSelectedTags.contains(server.tag)) {
       await _showBatchMenu();
       return;
     }
     final overlay =
         Overlay.of(context).context.findRenderObject() as RenderBox;
-    final position = RelativeRect.fromRect(
-      Rect.fromLTWH(
-        _secondaryTapPosition.dx,
-        _secondaryTapPosition.dy,
-        1,
-        1,
-      ),
-      Offset.zero & overlay.size,
-    );
+    // karing-v2: Android double-tap menu centered (aa 2026-12-13).
+    final centerMenu = forceSingle && Platform.isAndroid;
+    final position = centerMenu
+        ? RelativeRect.fromRect(
+            Rect.fromCenter(
+              center: Offset(overlay.size.width / 2, overlay.size.height / 2),
+              width: 1,
+              height: 1,
+            ),
+            Offset.zero & overlay.size,
+          )
+        : RelativeRect.fromRect(
+            Rect.fromLTWH(
+              _secondaryTapPosition.dx,
+              _secondaryTapPosition.dy,
+              1,
+              1,
+            ),
+            Offset.zero & overlay.size,
+          );
     final result = await showMenu<String>(
       context: context,
       position: position,
@@ -6962,17 +7157,17 @@ class ServerTableCardState extends State<ServerTableCard> {
     final testing = ServerManager.isTestLatency(widget.currentGroupId);
     return IconButton(
       tooltip: "点击测试当前组延迟",
-      iconSize: 16,
+      iconSize: 22,
       padding: EdgeInsets.zero,
-      constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+      constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
       onPressed: testing ? null : _testCurrentGroup,
       icon: testing
           ? const SizedBox(
-              width: 16,
-              height: 16,
+              width: 22,
+              height: 22,
               child: CircularProgressIndicator(strokeWidth: 2),
             )
-          : const Icon(Icons.speed, color: Colors.green),
+          : const Icon(Icons.schedule, color: Colors.green),
     );
   }
 
@@ -6989,9 +7184,9 @@ class ServerTableCardState extends State<ServerTableCard> {
     };
     return IconButton(
       tooltip: tooltip,
-      iconSize: 16,
+      iconSize: 22,
       padding: EdgeInsets.zero,
-      constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+      constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
       onPressed: _cycleLatencySort,
       icon: const Icon(
         Icons.swap_vert,
@@ -7032,7 +7227,7 @@ class ServerTableCardState extends State<ServerTableCard> {
                 child: _latencyTestButton(),
               ),
             ),
-            const SizedBox(width: 14),
+            const SizedBox(width: 26),
             SizedBox(
               width: 24,
               height: 28,
@@ -7084,7 +7279,7 @@ class ServerTableCardState extends State<ServerTableCard> {
                 },
                 onHorizontalDragEnd: (_) => _saveWidths(),
                 child: Container(
-                  width: 10,
+                  width: 18,
                   height: 28,
                   color: Colors.transparent,
                   // karing-v2：分隔线贴右边缘（与数据行单元格的右边框同 x），
@@ -7162,7 +7357,7 @@ class ServerTableCardState extends State<ServerTableCard> {
   /// 选中行里也不变色）。
   Widget _protoTag(String type) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
         color: ThemeDefine.webProtoBg(context),
         borderRadius: BorderRadius.circular(5),
@@ -7172,7 +7367,7 @@ class ServerTableCardState extends State<ServerTableCard> {
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(
-          fontSize: ThemeDefine.scaledFontSize(11),
+          fontSize: ThemeDefine.scaledFontSize(14),
           fontWeight: ThemeDefine.kFontWeightSecondary,
           color: ThemeDefine.webProtoText(context),
         ),
@@ -7196,7 +7391,10 @@ class ServerTableCardState extends State<ServerTableCard> {
       mainAxisAlignment: MainAxisAlignment.start,
       children: [
         SizedBox(
-          width: 32,
+          // karing-v2: 44px 放得下 4 位延迟数值（aa 2026-12-12：
+          // 32px 只能显示到百位三位数）；⚡ 框起点 10+44+2=56，
+          // 表头排序框间隔同步改 26，仍与 ⚡ 对齐。
+          width: 44,
           child: Text(
             text,
             maxLines: 1,
@@ -7376,7 +7574,12 @@ class ServerTableCardState extends State<ServerTableCard> {
                 }
               });
             },
-            onDoubleTap: () => widget.onSelectServer(server),
+            onTapDown: (details) {
+              _secondaryTapPosition = details.globalPosition;
+            },
+            onDoubleTap: () => Platform.isAndroid
+                ? _showRowMenu(server, forceSingle: true)
+                : widget.onSelectServer(server),
             onSecondaryTapDown: (details) {
               _secondaryTapPosition = details.globalPosition;
             },
@@ -7403,19 +7606,31 @@ class ServerTableCardState extends State<ServerTableCard> {
                   // 类型格包 _RowDragStartListener（鼠标按住直接拖，触屏
                   // 长按拖），别的列按住拖不动、只负责点选/框选；鼠标悬
                   // 停在类型格上显示抓手光标，提示这里能拖。
-                  _RowDragStartListener(
-                    index: index,
-                    child: MouseRegion(
-                      cursor: SystemMouseCursors.grab,
-                      child: _cell(
-                        'type',
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: _protoTag(server.getShowType()),
+                  // karing-v2：安卓整行长按拖（aa 2026-12-12），监听器
+                  // 包在 itemBuilder 的整行上，这里类型格不再重复挂，
+                  // 不然一次按下启动两次拖动。
+                  if (Platform.isAndroid)
+                    _cell(
+                      'type',
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: _protoTag(server.getShowType()),
+                      ),
+                    )
+                  else
+                    _RowDragStartListener(
+                      index: index,
+                      child: MouseRegion(
+                        cursor: SystemMouseCursors.grab,
+                        child: _cell(
+                          'type',
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: _protoTag(server.getShowType()),
+                          ),
                         ),
                       ),
                     ),
-                  ),
                   _cell('alias', _aliasCell(server, textColor)),
                   _cell(
                     'address',
@@ -7583,9 +7798,17 @@ class ServerTableCardState extends State<ServerTableCard> {
         // 类型格上（鼠标按住直接拖，触屏长按拖），这里不再包整行；24px
         // 拖动把手也去掉（类型格就是拖动区），表头那 24px 空位同步删
         // 掉，列不错位。快速点选/双击/框选不受影响。
+        // karing-v2：安卓整行长按拖动排序（aa 2026-12-12）：触屏走
+        // Delayed 长按识别器，单击选中、双击启动、上下滑动滚动都
+        // 不受影响；桌面仍只从类型格拖（防误拖），这里不包整行。
         return Container(
           key: _itemKeyFor(server.tag),
-          child: _row(server, isAlt, index),
+          child: Platform.isAndroid
+              ? _RowDragStartListener(
+                  index: index,
+                  child: _row(server, isAlt, index),
+                )
+              : _row(server, isAlt, index),
         );
       },
     );
@@ -7638,7 +7861,7 @@ class ServerTableCardState extends State<ServerTableCard> {
     final barActiveTextStyle = TextStyle(
       fontSize: ThemeDefine.scaledFontSize(12),
       fontWeight: ThemeDefine.kFontWeightBody,
-      color: ThemeDefine.selectedTextColor(context),
+      color: accent,
     );
     Widget sizeButton(String label, double width) {
       final active = _gridCardWidth == width;
@@ -7646,15 +7869,15 @@ class ServerTableCardState extends State<ServerTableCard> {
         height: 24,
         child: TextButton(
           style: TextButton.styleFrom(
-          // karing-v2：按钮横向内边距 4 → 2（aa 2026-12-08：九宫格栏
-            // 各项间距太宽，缩短）。
-            padding: const EdgeInsets.symmetric(horizontal: 2),
+          // karing-v2：按钮横向内边距 8 → 3（aa 2026-12-14：拖动条
+            // 加长后排序图标被挤出手机屏，九宫格栏各项间距调小）。
+            padding: const EdgeInsets.symmetric(horizontal: 3),
+            minimumSize: Size.zero,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             backgroundColor: active ? accent : null,
-            foregroundColor: active
-                ? ThemeDefine.selectedTextColor(context)
-                : null,
+            foregroundColor: active ? Colors.white : null,
             shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(3),
             ),
           ),
           onPressed: () {
@@ -7665,47 +7888,51 @@ class ServerTableCardState extends State<ServerTableCard> {
           },
           child: Text(
             label,
-            style: active ? barActiveTextStyle : barTextStyle,
+            style: active
+                ? barActiveTextStyle.copyWith(color: Colors.white)
+                : barTextStyle,
           ),
         ),
       );
     }
 
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      // karing-v2：这一行只按内容宽（aa 2026-12-08：真机九宫格栏
-      // 几项间距太大、滑条拉得很长，跟预览差太多）。Row 默认
-      // mainAxisSize max 会撑满整行宽、把几项摊开；改成 min 只按
-      // 内容宽，几项紧贴在左边，跟预览一样。
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // karing-v2：紧凑/宽松靠在一起、加背景框（aa 2026-12-08：
-          // 这两项离得太远）。两个按钮放进一个带底色+边框+圆角的
-          // 盒子里、中间不留空，看着就是一组分段开关；原来两按钮
-          // 之间 2px 的空也去掉了。盒子高 24，跟按钮同高。
-          Container(
-            height: 24,
-            decoration: BoxDecoration(
-              color: ThemeDefine.webPanel(context),
-              border: Border.all(color: ThemeDefine.webBorder(context)),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                sizeButton("紧凑", ThemeDefine.kGridCardWidthCompact),
-                sizeButton("宽松", ThemeDefine.kGridCardWidthLoose),
-              ],
-            ),
+    // Redesigned grid bar (aa 2026-12-14): one compact row, no
+    // horizontal scrolling, slider shrinks so the latency test and
+    // sort icons always stay visible on phones.
+    return Row(
+      children: [
+        Container(
+          height: 26,
+          decoration: BoxDecoration(
+            color: ThemeDefine.webPanel(context),
+            border: Border.all(color: ThemeDefine.webBorder(context)),
+            borderRadius: BorderRadius.circular(4),
           ),
-          // karing-v2：“自定义”字样已取消展示（aa 2026-12-08 点名）。
-          // 自定义状态不再单独占一个按钮，滑条和数字框本身就能看出
-          // 当前宽度；省下的位置给滑条加长。紧凑/宽松都不亮时即
-          // 表示当前是自定义宽度。
-          const SizedBox(width: 2),
-          SizedBox(
-            width: 140,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              sizeButton("紧凑", ThemeDefine.kGridCardWidthCompact),
+              Container(
+                width: 1,
+                height: 16,
+                color: ThemeDefine.webBorder(context),
+              ),
+              sizeButton("宽松", ThemeDefine.kGridCardWidthLoose),
+            ],
+          ),
+        ),
+        const SizedBox(width: 1),
+        // karing-v2：拖动条最宽 112（aa 2026-12-14 加长），手机窄屏
+        // 时自动缩短，保证后面时钟与排序图标始终显示出来。
+        Flexible(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 112),
+            child: SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 3,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
+            ),
             child: Slider(
               value: _gridCardWidth,
               min: ThemeDefine.kGridCardWidthMin,
@@ -7717,82 +7944,80 @@ class ServerTableCardState extends State<ServerTableCard> {
               },
               onChangeEnd: (_) => _saveGridCardWidth(),
             ),
-          ),
-          // karing-v2：数字框加上下微调箭头（aa 2026-12-08：九宫格这栏
-          // 按预览样式，数字右边要有上下箭头）。点上箭头 +1、下箭头
-          // -1，夹在滑条范围 105–340 里，改完即保存；滑条仍管大幅调。
-          // 框高 24，两个箭头各 12px 刚好放下。
-          Container(
-            height: 24,
-            padding: const EdgeInsets.only(left: 8, right: 2),
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: ThemeDefine.webPanel(context),
-              border: Border.all(color: ThemeDefine.webBorder(context)),
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  "${_gridCardWidth.round()}",
-                  style: barTextStyle,
-                ),
-                const SizedBox(width: 4),
-                Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    InkWell(
-                      onTap: () {
-                        setState(() {
-                          _gridCardWidth = (_gridCardWidth + 1).clamp(
-                            ThemeDefine.kGridCardWidthMin,
-                            ThemeDefine.kGridCardWidthMax,
-                          );
-                        });
-                        _saveGridCardWidth();
-                      },
-                      child: SizedBox(
-                        width: 16,
-                        height: 12,
-                        child: Icon(
-                          Icons.keyboard_arrow_up,
-                          size: 12,
-                          color: ThemeDefine.bodyTextColor(context),
-                        ),
-                      ),
-                    ),
-                    InkWell(
-                      onTap: () {
-                        setState(() {
-                          _gridCardWidth = (_gridCardWidth - 1).clamp(
-                            ThemeDefine.kGridCardWidthMin,
-                            ThemeDefine.kGridCardWidthMax,
-                          );
-                        });
-                        _saveGridCardWidth();
-                      },
-                      child: SizedBox(
-                        width: 16,
-                        height: 12,
-                        child: Icon(
-                          Icons.keyboard_arrow_down,
-                          size: 12,
-                          color: ThemeDefine.bodyTextColor(context),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
             ),
           ),
-          // karing-v2：自定义滑条右旁边的排序图标，三档循环（从低到高
-          // → 从高到低 → 恢复原样，-1 垫底）；排过之后图标变主题色。
-          const SizedBox(width: 2),
-          _latencySortButton(),
-        ],
-      ),
+        ),
+        Container(
+          height: 26,
+          padding: const EdgeInsets.only(left: 4, right: 0),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: ThemeDefine.webPanel(context),
+            border: Border.all(color: ThemeDefine.webBorder(context)),
+            borderRadius: BorderRadius.circular(4),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                "${_gridCardWidth.round()}",
+                style: barTextStyle,
+              ),
+              const SizedBox(width: 1),
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  InkWell(
+                    onTap: () {
+                      setState(() {
+                        _gridCardWidth = (_gridCardWidth + 1).clamp(
+                          ThemeDefine.kGridCardWidthMin,
+                          ThemeDefine.kGridCardWidthMax,
+                        );
+                      });
+                      _saveGridCardWidth();
+                    },
+                    child: SizedBox(
+                      width: 12,
+                      height: 11,
+                      child: Icon(
+                        Icons.keyboard_arrow_up,
+                        size: 11,
+                        color: ThemeDefine.bodyTextColor(context),
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: () {
+                      setState(() {
+                        _gridCardWidth = (_gridCardWidth - 1).clamp(
+                          ThemeDefine.kGridCardWidthMin,
+                          ThemeDefine.kGridCardWidthMax,
+                        );
+                      });
+                      _saveGridCardWidth();
+                    },
+                    child: SizedBox(
+                      width: 12,
+                      height: 11,
+                      child: Icon(
+                        Icons.keyboard_arrow_down,
+                        size: 11,
+                        color: ThemeDefine.bodyTextColor(context),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        // karing-v2：时钟与排序图标在九宫格栏里各收窄到 26 宽
+        // （aa 2026-12-14：各项间距调小，排序图标要显示出来）；
+        // 列表表头那两颗不受影响。
+        SizedBox(width: 26, height: 30, child: _latencyTestButton()),
+        SizedBox(width: 26, height: 30, child: _latencySortButton()),
+      ],
     );
   }
 
@@ -7891,7 +8116,12 @@ class ServerTableCardState extends State<ServerTableCard> {
             _multiSelectedTags.clear();
           });
         },
-        onDoubleTap: () => widget.onSelectServer(server),
+        onTapDown: (details) {
+          _secondaryTapPosition = details.globalPosition;
+        },
+        onDoubleTap: () => Platform.isAndroid
+                ? _showRowMenu(server, forceSingle: true)
+                : widget.onSelectServer(server),
         onSecondaryTapDown: (details) {
           _secondaryTapPosition = details.globalPosition;
         },

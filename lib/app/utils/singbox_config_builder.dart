@@ -526,7 +526,9 @@ class SingboxInboundMixedOptions extends SingboxInboundListenOptions {
   Map<String, dynamic> toJson() => {
         'type': type,
         'tag': tag,
-        'set_system_proxy': set_system_proxy,
+        // karing-v2: set_system_proxy is a karing Windows core extension;
+        // official sing-box (Android libbox) rejects unknown fields.
+        if (Platform.isWindows) 'set_system_proxy': set_system_proxy,
         ...super.toJson()
       };
 }
@@ -542,7 +544,9 @@ class SingboxInboundSocksOptions extends SingboxInboundListenOptions {
   Map<String, dynamic> toJson() => {
         'type': type,
         'tag': tag,
-        'set_system_proxy': set_system_proxy,
+        // karing-v2: set_system_proxy is a karing Windows core extension;
+        // official sing-box (Android libbox) rejects unknown fields.
+        if (Platform.isWindows) 'set_system_proxy': set_system_proxy,
         ...super.toJson()
       };
 }
@@ -558,7 +562,9 @@ class SingboxInboundHttpOptions extends SingboxInboundListenOptions {
   Map<String, dynamic> toJson() => {
         'type': type,
         'tag': tag,
-        'set_system_proxy': set_system_proxy,
+        // karing-v2: set_system_proxy is a karing Windows core extension;
+        // official sing-box (Android libbox) rejects unknown fields.
+        if (Platform.isWindows) 'set_system_proxy': set_system_proxy,
         ...super.toJson()
       };
 }
@@ -588,9 +594,8 @@ class SingboxInboundTunPlatformOptions {
     if (http_proxy != null) {
       ret['http_proxy'] = http_proxy;
     }
-    if (allow_bypass != null) {
-      ret['allow_bypass'] = allow_bypass;
-    }
+    // karing-v2: allow_bypass is a karing core extension; official
+    // sing-box rejects it in config (native side enables bypass itself).
     return ret;
   }
 }
@@ -726,17 +731,18 @@ class SingboxOutboundUrltest extends SingboxOutboundOptions {
     if (url != null) {
       ret['url'] = url;
     }
-    if (method != null) {
+    if (method != null && Platform.isWindows) {
       ret['method'] = method;
     }
     if (interval != null) {
       ret['interval'] = interval;
     }
     ret['interrupt_exist_connections'] = interrupt_exist_connections;
-    if (default_ != null) {
+    if (default_ != null && Platform.isWindows) {
       ret['default'] = default_;
     }
-    if (retest_if_network_udpate != null) {
+    // karing-v2: karing core extension; official sing-box rejects it.
+    if (retest_if_network_udpate != null && Platform.isWindows) {
       ret['retest_if_network_udpate'] = retest_if_network_udpate;
     }
     if (tolerance != null) {
@@ -856,7 +862,9 @@ class SingboxConfigBuilder {
     exp.clash_api.external_controller =
         "$externalControllerHost:${setting.proxy.controlPort}";
     exp.clash_api.secret = secret;
-    exp.cache_file.enabled = true;
+    // karing-v2: Android cache-file lock timeout on restart; disable it
+    // there (only stores fakeip/urltest cache, not needed for proxying).
+    exp.cache_file.enabled = !Platform.isAndroid;
     exp.cache_file.path = cache_file;
     exp.debug.max_threads = null;
 
@@ -1132,7 +1140,11 @@ class SingboxConfigBuilder {
       } else {
         tun.stack = SingboxInboundTunOptions.tunModeGvisor;
       }
-        tun.auto_route = Platform.isWindows ? setting.tun.autoRoute : true;
+        // karing-v2: Android proxy-only (TUN off, proxy on): no routes,
+        // only platform http_proxy so apps use the local proxy port.
+        final androidProxyOnly = Platform.isAndroid && !setting.tun.enable;
+        tun.auto_route =
+            androidProxyOnly ? false : (Platform.isWindows ? setting.tun.autoRoute : true);
         tun.strict_route = setting.tun.strictRoute;
 
       tun.address = ["${SingboxInboundTunOptions.i4Address}/30"];
@@ -1403,7 +1415,7 @@ class SingboxConfigBuilder {
             type != kOutboundTypeDirect) {
           continue;
         }
-        if (setting.tls.enableFragment) {
+        if (setting.tls.enableFragment && Platform.isWindows) {
           outbound["tcp_fast_open"] = false;
           outbound["tls_fragment"] = {
             "enabled": true,
@@ -1411,7 +1423,8 @@ class SingboxConfigBuilder {
             "sleep": setting.tls.fragmentSleep
           };
         }
-        if (type == "vless" || type == "vmess" || type == "trojan") {
+        if (Platform.isWindows &&
+            (type == "vless" || type == "vmess" || type == "trojan")) {
           var transport = tls["transport"];
           if (transport != "ws" &&
               transport != "grpc" &&
@@ -1788,8 +1801,13 @@ class SingboxConfigBuilder {
           if (rule.port.isNotEmpty) {
             rules["port"] = rule.port;
           }
-          if (rule.portRanges.isNotEmpty) {
-            rules["port_range"] = rule.portRanges;
+          // sing-box rejects port 0; 0-65535 means all ports, drop it.
+          final validPortRanges = rule.portRanges
+              .where((e) => e.trim() != "0-65535")
+              .map((e) => e.startsWith("0-") ? "1-${e.substring(2)}" : e)
+              .toList();
+          if (validPortRanges.isNotEmpty) {
+            rules["port_range"] = validPortRanges;
           }
           if (rule.protocol.isNotEmpty) {
             rules["protocol"] = rule.protocol;
@@ -1834,7 +1852,11 @@ class SingboxConfigBuilder {
             "outbound": ruleTag,
             "name": name,
             "type": "logical",
-            "mode": rule.or ? "or" : "and",
+            // v2rayN rule fields are AND across fields (values in one
+            // field are OR, already a list). "or" here made the preset
+            // block-udp443 rule block all port 443 and all UDP, so v2
+            // mode could not open any HTTPS site (aa 2026-12-14).
+            "mode": "and",
           });
 
           rules.remove("ip_cidr");
@@ -1866,14 +1888,14 @@ class SingboxConfigBuilder {
                   "rules": ruleDNSList,
                   "name": "$name[dns$fakeip]",
                   "type": "logical",
-                  "mode": rule.or ? "or" : "and",
+                  "mode": "and",
                 }, dnsRule);
               } else if (dnsRule == kDnsTagBlock) {
                 _addDiversionDnsRule(dnsOptions, {
                   "rules": ruleDNSList,
                   "name": "$name[dns]",
                   "type": "logical",
-                  "mode": rule.or ? "or" : "and",
+                  "mode": "and",
                 }, dnsRule);
               }
             }
@@ -2411,7 +2433,7 @@ class SingboxConfigBuilder {
           option.type = "local";
         }
         if (exportType == SingboxExportType.karing) {
-          option.is_asset = Platform.isAndroid ? true : null;
+          option.is_asset = null; // karing-v2: official sing-box rejects is_asset; native side extracts assets to disk
           option.path = "flutter_assets/assets/datas/geosite/$rs.srs";
         }
 
@@ -2431,7 +2453,7 @@ class SingboxConfigBuilder {
           option.type = "local";
         }
         if (exportType == SingboxExportType.karing) {
-          option.is_asset = Platform.isAndroid ? true : null;
+          option.is_asset = null; // karing-v2: official sing-box rejects is_asset; native side extracts assets to disk
           option.path = "flutter_assets/assets/datas/geoip/$rs.srs";
         }
 
@@ -2451,7 +2473,7 @@ class SingboxConfigBuilder {
           option.type = "local";
         }
         if (exportType == SingboxExportType.karing) {
-          option.is_asset = Platform.isAndroid ? true : null;
+          option.is_asset = null; // karing-v2: official sing-box rejects is_asset; native side extracts assets to disk
           option.path = "flutter_assets/assets/datas/acl/$rs.srs";
         }
 
@@ -2708,6 +2730,15 @@ class SingboxConfigBuilder {
     // 这里当安全网（旧节点还带着 mux 时也不让它漏进去）。
     values.remove("finalmask");
     values.remove("mux");
+    // karing-v2: tls_fragment / tls.tls_tricks are hiddify/karing core
+    // extensions; official sing-box (Android) rejects them.
+    if (!Platform.isWindows) {
+      values.remove("tls_fragment");
+      final tlsMap = values["tls"];
+      if (tlsMap is Map) {
+        tlsMap.remove("tls_tricks");
+      }
+    }
     // ③ SS/SOCKS 的 transport 与 tls：编辑器里照 v2rayN 样子
     // 显示、只存不发，sing-box 的这两个出站没有这两个字段
     // （实测 SS 带 transport 报 unknown field "transport"）；

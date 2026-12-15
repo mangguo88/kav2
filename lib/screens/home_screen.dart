@@ -44,6 +44,7 @@ import 'package:kav2/app/utils/network_utils.dart';
 import 'package:kav2/app/utils/path_utils.dart';
 import 'package:kav2/app/utils/platform_utils.dart';
 import 'package:kav2/app/utils/proxy_conf_utils.dart';
+import 'package:kav2/app/utils/routing_scheme_utils.dart';
 import 'package:kav2/app/utils/singbox_config_builder.dart';
 import 'package:kav2/app/utils/stacktrace_utils.dart';
 import 'package:kav2/app/utils/system_scheme_utils.dart';
@@ -767,9 +768,8 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
       final proxyDown = (totalDown - directDown).clamp(0, 1 << 62);
       _statusTrafficNotifier.value =
           "proxy ↑${ProxyConfUtils.convertTrafficToStringDouble(proxyUp)}/s "
-          "↓${ProxyConfUtils.convertTrafficToStringDouble(proxyDown)}/s | "
-          "direct ↑${ProxyConfUtils.convertTrafficToStringDouble(directUp)}/s "
-          "↓${ProxyConfUtils.convertTrafficToStringDouble(directDown)}/s";
+          // karing-v2: only proxy traffic shown (aa 2026-12-13).
+          "↓${ProxyConfUtils.convertTrafficToStringDouble(proxyDown)}/s";
     }
     _prevUpTotal = con.uploadTotal;
     _prevDownTotal = con.downloadTotal;
@@ -1181,7 +1181,9 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
       return await checkAndReload(from, disableShowAlertDialog: true);
     }
     if (_state == FlutterVpnServiceState.disconnected) {
-      return await start(from, disableShowAlertDialog: true);
+      // Background/test starts must not flip the proxy switch.
+      return await start(from,
+          disableShowAlertDialog: true, syncProxy: false);
     }
     return null;
   }
@@ -1589,6 +1591,15 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
 
     setState(() {});
+    if (Platform.isAndroid && !Biz.isTestOnlyServiceStart) {
+      // Reload (TUN toggle / mode switch / node switch) must keep the
+      // Android capture: TUN off proxy-only capture on, TUN on only
+      // for global. Sync before setServer generates the config.
+      SettingManager.getConfig().tun.appendHttpProxy =
+          !SettingManager.getConfig().tun.enable ||
+          SettingManager.getConfig().proxyMode ==
+              SettingConfig.proxyModeGlobal;
+    }
     var result = await setServer();
     bool tunMode = await VPNService.getTunMode();
     if (result.item1 == null) {
@@ -1945,6 +1956,8 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
         // setServerAndReload 在未连接时直接 return，只改内存里的
         // _currentServer，配置文件不重新生成、服务也不启动。
         if (_state == FlutterVpnServiceState.connected) {
+          SettingManager.getConfig().proxy.proxySwitchOn = true;
+          SettingManager.save();
           await setServerAndReload("ServerSelectScreen");
         } else if (_state == FlutterVpnServiceState.disconnected ||
             _state == FlutterVpnServiceState.invalid) {
@@ -1994,6 +2007,8 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
       // 系统代理”开关（start()/restart() 里按开关决定）或顶栏代理
       // 开关手动控制，双击不绕过开关直接开）。
       if (_state == FlutterVpnServiceState.connected) {
+        SettingManager.getConfig().proxy.proxySwitchOn = true;
+        SettingManager.save();
         await setServerAndReload("ServerTableCard");
       } else if (_state == FlutterVpnServiceState.disconnected ||
           _state == FlutterVpnServiceState.invalid) {
@@ -2049,9 +2064,16 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     return null;
   }
 
+  // Shield is the only node-networking switch (aa 2026-12-14: the
+  // proxy switch duplicated it, so it is removed). Click starts the
+  // node (shield turns green with a pulse animation once connected),
+  // click again stops it. Restarting the core stays on the refresh
+  // icon in the function bar.
   Future<ReturnResultError?> onTapToggle(String from) async {
     bool started = await VPNService.getStarted();
     if (started) {
+      SettingManager.getConfig().proxy.proxySwitchOn = false;
+      SettingManager.save();
       await stop();
       return null;
     } else {
@@ -2073,10 +2095,32 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     AccessibilityUtils.announce(context, tcontext.meta.disconnected);
   }
 
+  // Separate functions (aa 2026-12-14), never conflicting: proxy
+  // switch and shield are the same node-networking on/off and sync
+  // together; TUN switch is TUN capture on/off only; system proxy is
+  // unrelated to the proxy switch and opens only with TUN on AND a
+  // global routing rule, closing when TUN closes or global is left.
+  // syncProxy=false (shield restart, background/test start) preserves
+  // the proxy switch as it was.
   Future<ReturnResultError?> start(
     String from, {
     bool disableShowAlertDialog = false,
+    bool syncProxy = true,
   }) async {
+    final wantProxy = syncProxy && !Biz.isTestOnlyServiceStart;
+    final isGlobal =
+        SettingManager.getConfig().proxyMode ==
+        SettingConfig.proxyModeGlobal;
+    if (Platform.isAndroid) {
+      // Android browser traffic only enters the core via TUN capture
+      // or the proxy-only VPN http_proxy capture. Shield start must
+      // network without TUN (aa 2026-12-14), so with TUN off the
+      // proxy capture is on; with TUN on it follows the system-proxy
+      // rule (global only). Windows registry system proxy is separate.
+      SettingManager.getConfig().tun.appendHttpProxy =
+          !Biz.isTestOnlyServiceStart &&
+          (!SettingManager.getConfig().tun.enable || isGlobal);
+    }
       if (SettingManager.getConfig().chainProxy.isNotEmpty) {
         final tcontext = Translations.of(context);
         await DialogUtils.showAlertDialog(
@@ -2148,6 +2192,24 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     }
 
     var state = await VPNService.getState();
+    // karing-v2: Android start while the core is already running (e.g.
+    // latency test started it) must restart with the new config, not
+    // fail with wrong state (aa 2026-12-13). stop() waits until the
+    // native core is really down, so ports are free before start.
+    if (Platform.isAndroid &&
+        (state == FlutterVpnServiceState.connecting ||
+            state == FlutterVpnServiceState.connected ||
+            state == FlutterVpnServiceState.disconnecting ||
+            state == FlutterVpnServiceState.reasserting)) {
+      await stop();
+      state = await VPNService.getState();
+      // stop() clears appendHttpProxy; re-apply the capture intent or
+      // the generated config has no http_proxy capture and Android
+      // browser traffic goes direct (aa 2026-12-14 v2 mode reset).
+      SettingManager.getConfig().tun.appendHttpProxy =
+          !Biz.isTestOnlyServiceStart &&
+          (!SettingManager.getConfig().tun.enable || isGlobal);
+    }
     if (state == FlutterVpnServiceState.connecting ||
         state == FlutterVpnServiceState.connected ||
         state == FlutterVpnServiceState.disconnecting ||
@@ -2236,6 +2298,15 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
       AccessibilityUtils.announce(context, err.message);
       return err;
     }
+    if (wantProxy) {
+      SettingManager.getConfig().proxy.proxySwitchOn = true;
+      SettingManager.save();
+    }
+    if (!Biz.isTestOnlyServiceStart && Platform.isWindows) {
+      await VPNService.setSystemProxy(
+        isGlobal && SettingManager.getConfig().tun.enable,
+      );
+    }
     AccessibilityUtils.announce(context, tcontext.meta.connected);
     if (PlatformUtils.isPC()) {
       var settingConfig = SettingManager.getConfig();
@@ -2271,7 +2342,7 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     print("${result.exitCode}, ${result.stderr}, ${result.stdout}");*/
   }
 
-  void onOutboundModeChanged(Mode mode) async {
+  Future<void> onOutboundModeChanged(Mode mode) async {
     await setServerAndReload("outbound_mode");
     // karing-v2：代理模式联动电脑系统代理（aa 2026-12-09：只有设置
     // 全局代理才打开电脑代理开关，设置别的模式（绕过大陆/规则/
@@ -2280,13 +2351,22 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     // 决定。只在服务已连接时改——服务没跑时开系统代理会指向没监听
     // 的本地端口、直接断网。
     final state = await VPNService.getState();
-    if (state == FlutterVpnServiceState.connected) {
-      await VPNService.setSystemProxy(mode == Mode.global);
+    if (state == FlutterVpnServiceState.connected && Platform.isWindows) {
+      await VPNService.setSystemProxy(
+        mode == Mode.global && SettingManager.getConfig().tun.enable,
+      );
     }
   }
 
-  void onTunChanged(bool value) async {
-    await setServerAndReload("tun");
+  // TUN switch only controls TUN capture (aa 2026-12-14): it never
+  // starts or stops node networking and never touches the proxy
+  // switch/shield. While connected it reloads so TUN and the system
+  // proxy (TUN on + global rule only) follow at once; while
+  // disconnected it just saves the setting for the next start.
+  Future<void> onTunChanged(bool value) async {
+    if (await VPNService.getStarted()) {
+      await setServerAndReload("tun");
+    }
   }
 
   void onTunRouteExclusionChanged(bool value) async {
@@ -2452,7 +2532,13 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     // karing-v2：节点表格数据（当前显示的分组），只读现有 ServerManager 数据。
     // _tableGroupId 为空时跟随当前节点所在分组；点分组胶囊后固定显示该分组；
     // 选“所有”时显示全部节点的合并列表。
-    final tableGroupId = _tableGroupId.isEmpty ? groupid : _tableGroupId;
+    var tableGroupId = _tableGroupId.isEmpty ? groupid : _tableGroupId;
+    // karing-v2: hide urltest_out placeholder (aa 2026-12-13, option A):
+    // when current server is the auto-select placeholder, show all groups
+    // instead of a list with only that useless row.
+    if (tableGroupId == ServerManager.getUrltestGroupId()) {
+      tableGroupId = ThemeDefine.kAllGroupsId;
+    }
     final tableGroups = ServerManager.getConfig().items;
     List<ProxyConfig> tableServers = [];
     if (tableGroupId == ThemeDefine.kAllGroupsId) {
@@ -2648,20 +2734,18 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     bool vertical = false,
     required bool hasSettingBadge,
   }) {
-    final mode = proxyModeFromSetting();
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final showRightPanelButton = MediaQuery.of(context).size.width >= 900;
-    // karing-v2：左侧栏间距统一 4px（aa 2026-12-09：竖排时重启/
-    // 代理/TUN/列表九宫格/测速/规则模式/深色/右侧栏/设置这 8 处
-    // 之间都是 4px）；置顶栏横排不动，还是原来传的 v。
+    // karing-v2：左侧栏间距统一 8px（aa 2026-12-09 定 4px，
+    // 2026-12-12 改：竖排图标加大、间距加宽到 8px）；
+    // 置顶栏横排不动，还是原来传的 v。
     Widget gap(double v) =>
-        vertical ? const SizedBox(height: 4) : SizedBox(width: v);
+        vertical ? const SizedBox(height: 8) : SizedBox(width: v);
       // karing-v2：代理/TUN 两个开关放最前面、列表图标前面（aa 2026-12-07 定）。
       // 视图切换两个图标分开排，是两个独立按钮、中间留空隙
       // （原来两个紧挨着、像一个整体；aa 2026-12-06 要求分开）。
       // 列表放前面、九宫格放后面（aa 2026-12-06 定）。
       // 当前激活的那个用主题色高亮；点哪个切哪个。
-      final accent = ThemeDefine.accentColor(context);
       final inactiveColor = ThemeDefine.bodyTextColor(context);
       // karing-v2：模式地球图标状态（aa 2026-12-09：统一用网格地球
       // 图标；代理未启用蓝色、启用绿色并转动）。只为测延迟启动的
@@ -2674,12 +2758,15 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
       final globeColor = proxyRunning
           ? ThemeDefine.accentColor(context)
           : Colors.blue;
-      final modeLabel = switch (mode) {
-        Mode.global => "全局代理",
-        Mode.bypass => "绕过大陆",
-        Mode.rule => "规则",
-        Mode.direct => "直连",
-      };
+      // karing-v2: label shows selected rule type + scheme
+      // (aa 2026-12-13), e.g. v2 / V4-绕过大陆.
+      final ruleSetsLabel = SettingManager.getConfig().ruleSets;
+      final modeLabel = ruleSetsLabel.enableV2rayRouting
+          ? "v2 · ${V2rayRoutingSchemes.loadSync().currentScheme.name}"
+          : (SettingManager.getConfig().proxyMode ==
+                    SettingConfig.proxyModeGlobal
+                ? "ka · 全局代理"
+                : "ka · 预设分组分流");
       return [
         // karing-v2：工具栏位置切换（aa 2026-12-09：默认左侧栏；点这
         // 个图标在置顶栏/左侧栏之间切换，放在重启图标前面。图标按当
@@ -2689,6 +2776,7 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
           children: [
             _topIconButton(
               icon: vertical ? Icons.horizontal_split : Icons.vertical_split,
+              color: const Color(0xFF7E57C2),
               tooltip: vertical ? "切换到置顶栏" : "切换到左侧栏",
               onPressed: () {
                 SettingManager.getConfig().ui.toolbarPosition =
@@ -2710,26 +2798,20 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
           children: [
             _topIconButton(
               icon: Icons.refresh,
+              color: const Color(0xFF1E88E5),
               tooltip: "重启服务器",
               onPressed: () => _tableKey.currentState?.restartService(),
             ),
           ],
         ),
         gap(2),
-        _TopBarSwitch(
-          label: "代理",
-          getValue: VPNService.getSystemProxyEnable,
-          onChanged: _onSystemProxyToggle,
-          pollOnWindows: true,
-          onLabelTap: onSystemProxyPressed,
-          // karing-v2：竖排时标签在上、开关在下（aa 2026-12-09）。
-          vertical: vertical,
-        ),
-        gap(4),
+        // No proxy switch here (aa 2026-12-14): node on/off is the
+        // shield in the status bar, this bar keeps only TUN.
         _TopBarSwitch(
           label: "TUN",
-          getValue: VPNService.getTunMode,
+          getValue: VPNService.getTunSwitchValue,
           onChanged: _onTunToggle,
+          pollOnWindows: true,
           // karing-v2：竖排时标签在上、开关在下（aa 2026-12-09）。
           vertical: vertical,
         ),
@@ -2744,13 +2826,13 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
             _topIconButton(
               icon: Icons.view_list,
               tooltip: "列表视图",
-              color: !_isGridView ? accent : inactiveColor,
+              color: !_isGridView ? const Color(0xFF00897B) : inactiveColor,
               onPressed: !_isGridView ? null : () => _setViewMode(false),
             ),
             _topIconButton(
               icon: Icons.grid_view,
               tooltip: "九宫格视图",
-              color: _isGridView ? accent : inactiveColor,
+              color: _isGridView ? const Color(0xFFFB8C00) : inactiveColor,
               onPressed: _isGridView ? null : () => _setViewMode(true),
             ),
           ],
@@ -2767,16 +2849,63 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
         // 项（全局代理/绕过大陆）定宽，选“规则”这种短词时箭头离文字
         // 老远；改成 PopupMenuButton，按钮是“文字+箭头”的紧凑 Row，
         // 宽跟着当前选项走，箭头永远贴着文字。
-        PopupMenuButton<Mode>(
+        PopupMenuButton<String>(
           tooltip: "代理模式：$modeLabel",
-          initialValue: mode,
-          onSelected: (value) => _setOutboundMode(value),
-          itemBuilder: (context) => const [
-            PopupMenuItem(value: Mode.global, child: Text("全局代理")),
-            PopupMenuItem(value: Mode.bypass, child: Text("绕过大陆")),
-            PopupMenuItem(value: Mode.rule, child: Text("规则")),
-            PopupMenuItem(value: Mode.direct, child: Text("直连")),
-          ],
+          // karing-v2: menu opens to the right-below so it does not
+          // cover the proxy icon (aa 2026-12-13).
+          offset: const Offset(48, 0),
+          onSelected: (value) {
+            if (value == "v2") {
+              _setRuleType(true);
+            } else if (value == "ka") {
+              _setRuleType(false);
+            } else if (value == "ka-global") {
+              _setRuleType(false, mode: Mode.global);
+            } else if (value.startsWith("scheme:")) {
+              _setV2Scheme(value.substring(7));
+            }
+          },
+          itemBuilder: (context) {
+            final ruleSets = SettingManager.getConfig().ruleSets;
+            final schemes = V2rayRoutingSchemes.loadSync();
+            return [
+              PopupMenuItem(
+                value: "v2",
+                child: Text(
+                  "v2规则${ruleSets.enableV2rayRouting ? " ✓" : ""}",
+                ),
+              ),
+              PopupMenuItem(
+                value: "ka",
+                child: Text(
+                  "ka规则${ruleSets.enableKaringDiversion ? " ✓" : ""}",
+                ),
+              ),
+              const PopupMenuDivider(),
+              if (ruleSets.enableV2rayRouting)
+                for (final scheme in schemes.schemes)
+                  PopupMenuItem(
+                    value: "scheme:${scheme.id}",
+                    child: Text(
+                      "${scheme.name}${scheme.id == schemes.currentScheme.id ? " ✓" : ""}",
+                    ),
+                  )
+              else ...[
+                PopupMenuItem(
+                  value: "ka",
+                  child: Text(
+                    "预设分组分流${SettingManager.getConfig().proxyMode != SettingConfig.proxyModeGlobal ? " ✓" : ""}",
+                  ),
+                ),
+                PopupMenuItem(
+                  value: "ka-global",
+                  child: Text(
+                    "全局代理${SettingManager.getConfig().proxyMode == SettingConfig.proxyModeGlobal ? " ✓" : ""}",
+                  ),
+                ),
+              ],
+            ];
+          },
           // karing-v2：竖排时图标在上、全部字竖着排、箭头在下
           // （aa 2026-12-09：选方案二、图标+全部字体显示；横排时
           // 还是“文字+箭头”横着显示，不动）。
@@ -2788,17 +2917,43 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
                   children: [
                     _ModeGlobeIcon(spinning: proxyRunning, color: globeColor),
                     const SizedBox(height: 2),
+                    // Rule type, green dot, selected scheme: no blank
+                    // line between them (aa 2026-12-14).
                     Text(
-                      switch (mode) {
-                        Mode.global => "全\n局\n代\n理",
-                        Mode.bypass => "绕\n过\n大\n陆",
-                        Mode.rule => "规\n则",
-                        Mode.direct => "直\n连",
-                      },
+                      modeLabel.split(" · ").first,
                       textAlign: TextAlign.center,
                       style: TextStyle(
                         fontSize: ThemeDefine.scaledFontSize(14),
-                        height: 1.35,
+                        height: 1.0,
+                        fontWeight: ThemeDefine.kFontWeightBody,
+                        color: ThemeDefine.bodyTextColor(context),
+                      ),
+                    ),
+                    Container(
+                      width: 8,
+                      height: 8,
+                      margin: const EdgeInsets.symmetric(vertical: 3),
+                      decoration: const BoxDecoration(
+                        color: Colors.green,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    Text(
+                      modeLabel
+                          .split(" · ")
+                          .skip(1)
+                          .join(" · ")
+                          .replaceAllMapped(
+                            RegExp(r"([A-Za-z0-9]+)|([^A-Za-z0-9\n])"),
+                            (m) => "${m.group(0)}\n",
+                          )
+                          .trim(),
+                      maxLines: 12,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: ThemeDefine.scaledFontSize(14),
+                        height: 1.0,
                         fontWeight: ThemeDefine.kFontWeightBody,
                         color: ThemeDefine.bodyTextColor(context),
                       ),
@@ -2842,6 +2997,7 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
           children: [
             _topIconButton(
               icon: isDark ? Icons.light_mode : Icons.dark_mode,
+              color: const Color(0xFFFFB300),
               tooltip: isDark ? "浅色模式" : "深色模式",
               onPressed: _toggleTheme,
             ),
@@ -2862,6 +3018,7 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
             children: [
               _topIconButton(
                 icon: _showRightPanel ? Icons.info : Icons.info_outline,
+                color: const Color(0xFF039BE5),
                 tooltip: "右侧栏",
                 onPressed: () {
                   setState(() {
@@ -2879,6 +3036,7 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
           children: [
             _topIconButton(
               icon: Icons.qr_code_scanner,
+              color: const Color(0xFFD81B60),
               tooltip: "扫码添加",
               onPressed: onTapScanQrcode,
             ),
@@ -2893,20 +3051,25 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
               message: "设置",
               child: InkWell(
                 onTap: onTapSetting,
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(4),
                 child: Stack(
                   children: [
-                    // karing-v2：设置齿轮 24px 框、16px 图标（跟顶栏
-                    // 图标按钮同尺寸；原来 28px 框）。
-                    const SizedBox(
-                      width: 24,
-                      height: 24,
-                      child: Icon(Icons.settings_outlined, size: 16),
+                    // karing-v2：设置齿轮跟顶栏图标按钮同尺寸；
+                    // 竖排时同步加大到 32px 框、20px 图标
+                    // （aa 2026-12-12：最下面的设置图标没同步变大）。
+                    SizedBox(
+                      width: vertical ? 32 : 24,
+                      height: vertical ? 32 : 24,
+                      child: Icon(
+                        Icons.settings_outlined,
+                        size: vertical ? 20 : 16,
+                        color: const Color(0xFF546E7A),
+                      ),
                     ),
                     if (hasSettingBadge)
                       Positioned(
-                        left: 5,
-                        top: 2,
+                        left: vertical ? 7 : 5,
+                        top: vertical ? 3 : 2,
                         child: Container(
                           width: 8,
                           height: 8,
@@ -2931,9 +3094,12 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
   /// 放主区顶部，两边共用同一份。
   Widget _buildPillsBar() {
     final tableGroups = ServerManager.getConfig().items;
-    final tableGroupId = _tableGroupId.isEmpty
+    var tableGroupId = _tableGroupId.isEmpty
         ? getCurrentGroupId()
         : _tableGroupId;
+    if (tableGroupId == ServerManager.getUrltestGroupId()) {
+      tableGroupId = ThemeDefine.kAllGroupsId;
+    }
     final showPills = SettingManager.getConfig().ui.showDiversionGroup;
     if (!showPills) {
       return const SizedBox.shrink();
@@ -3111,12 +3277,19 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     required VoidCallback? onPressed,
     Color? color,
   }) {
+    // karing-v2：竖排（左侧栏）时图标加大（aa 2026-12-12）：
+    // 图标 16→20、按钮 24→32、内边距 4→6；横排保持原样。
+    final vertical =
+        SettingManager.getConfig().ui.toolbarPosition == "left";
     return Tooltip(
       message: tooltip,
       child: IconButton(
-        icon: Icon(icon, size: 16, color: color),
-        padding: const EdgeInsets.all(4),
-        constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+        icon: Icon(icon, size: vertical ? 20 : 16, color: color),
+        padding: EdgeInsets.all(vertical ? 6 : 4),
+        constraints: BoxConstraints(
+          minWidth: vertical ? 32 : 24,
+          minHeight: vertical ? 32 : 24,
+        ),
         style: IconButton.styleFrom(
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         ),
@@ -3136,7 +3309,7 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
       decoration: BoxDecoration(
         color: ThemeDefine.webPanel(context),
         border: Border.all(color: ThemeDefine.webBorder(context)),
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(4),
       ),
       child: vertical
           ? Column(mainAxisSize: MainAxisSize.min, children: children)
@@ -3182,111 +3355,35 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     final latencySuffix = latencyText == "—" || latencyText == "-1"
         ? latencyText
         : "$latencyText ms";
-    final serverText = _currentServer.tag.isEmpty
+    final isUrltestPlaceholder =
+        _currentServer.groupid == ServerManager.getUrltestGroupId() &&
+        _currentServer.tag == kOutboundTagUrltest;
+    final serverText = _currentServer.tag.isEmpty || isUrltestPlaceholder
         ? "未选择节点"
         : "[${_currentServer.getShowType()}] ${_currentServer.tag} "
               "(${_currentServer.server}:${_currentServer.serverport})";
+    // Bottom bar: tight rows, no empty lines (aa 2026-12-14). Row 1
+    // local ports, row 2 node + latency on one line, row 3 big shield
+    // before the proxy traffic, side by side with it.
+    final shieldSize = Platform.isAndroid ? 36.0 : 26.0;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-      // karing-v2：底部状态栏不要背景框（aa 2026-12-08 点名）。
-      // 去掉 webToolbar 底色和顶部边框线，状态栏与页面底色融为一体。
-      // 一行时左组靠左、右组靠右（Wrap spaceBetween，两端分布、
-      // 不居中）；窄屏折成两行时，每行只有一个组，spaceBetween 下
-      // 单组靠左，两行都靠左对齐。两行之间行距仍是 0，按钮仍是
-      // shrinkWrap 20px，两行文字之间约 2px。
-      // karing-v2：两栏中间隔开点、加一条分隔线（aa 2026-12-08）。
-      // Wrap 间距 8→16，两栏之间最少隔 16px；分隔线放在右组最前面、
-      // 跟着右组走（窄屏折行时线也在右组行首，不会单独飘到一行）。
-      child: Wrap(
-        alignment: WrapAlignment.spaceBetween,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: 16,
-        runSpacing: 0,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          // 左组：盾牌 + 本地端口。
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-          Tooltip(
-            message: stateTooltip,
-            child: Semantics(
-              label: stateTooltip,
-              button: true,
-              enabled: !working,
-              toggled: connected,
-              child: IconButton(
-                tooltip: stateTooltip,
-                focusNode: _focusNodeSwitch,
-                iconSize: 20,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(
-                  minWidth: 28,
-                  minHeight: 20,
-                ),
-                // karing-v2：盾牌按钮也要 shrinkWrap（aa 2026-12-08：
-                // 底部栏两行间距收不下去）。只写 constraints 不够，
-                // IconButton 默认 tapTargetSize padded 会按 48px
-                // 垫高，行高就被撑回 28+；shrinkWrap 后才真正 20px，
-                // 两行文字之间只剩约 2px。
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                onPressed: working
-                    ? null
-                    : () async {
-                        _working = true;
-                        await onTapToggle("switch");
-                        _working = false;
-                        setState(() {});
-                      },
-                icon: working
-                    ? RepaintBoundary(
-                        child: Rotation(
-                          child: Icon(
-                            CupertinoIcons.checkmark_shield,
-                            color: Colors.red,
-                          ),
-                        ),
-                      )
-                    : Icon(
-                        connected
-                            ? CupertinoIcons.checkmark_shield
-                            : CupertinoIcons.xmark_shield,
-                        color: connected ? Colors.green : Colors.red,
-                      ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
           Text(
             "本地:[socks:${proxy.socksLocalPort}] | [http:${proxy.httpLocalPort}]",
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: ThemeDefine.scaledFontSize(13),
               fontWeight: ThemeDefine.kFontWeightSecondary,
               color: ThemeDefine.webDim(context),
             ),
           ),
-            ],
-          ),
-          // 右组：当前节点/延迟 + 流量 + 闪电（首页显示开关都关时整组不显示）。
-          // karing-v2：右组改 Wrap（aa 2026-12-09：版面缩小时流量
-          // 要作为第三行显示、不是隐藏起来——原来是 Row，右组一宽、
-          // 流量就被挤出可视区；改 Wrap 后流量那一段（分隔线+文字）
-          // 是一个整体子项，窄了就整段换到下一行，不会被截掉）。
           if (ui.showCurrentServer || ui.showLatency)
-            Wrap(
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-          // karing-v2：两栏之间的分隔线（aa 2026-12-08）：1px 竖线、
-          // 高 20px、边框色，放在右组最前面，线后留 12px 再接节点文字。
-          Container(
-            width: 1,
-            height: 20,
-            color: ThemeDefine.webBorder(context),
-          ),
-          const SizedBox(width: 12),
-          // karing-v2：首页显示开关——当前节点/延迟（都关时整段不显示）。
-          InkWell(
+            InkWell(
               onTap: () async {
                 await onTapServerSelect();
               },
@@ -3300,78 +3397,112 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
                           color: ThemeDefine.bodyTextColor(context),
                         ),
                       ),
-                    if (ui.showLatency && _currentServer.tag.isNotEmpty)
+                    if (ui.showLatency &&
+                        _currentServer.tag.isNotEmpty &&
+                        !isUrltestPlaceholder)
                       TextSpan(
                         text: " 延迟：$latencySuffix",
                         style: TextStyle(color: latencyColor),
                       ),
                   ],
                 ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   fontSize: ThemeDefine.scaledFontSize(13),
                   fontWeight: ThemeDefine.kFontWeightBody,
                 ),
               ),
             ),
-          const SizedBox(width: 8),
-          // karing-v2：底部栏一行流量跑动（aa 2026-12-09：节点正常
-          // 才显示，proxy/direct 速度全在一行；节点不正常（延迟 -1/
-          // —）时不显示流量，延迟 -1 本来就显示在节点信息里）。流量
-          // 文字走 _statusTrafficNotifier，每秒更新只重建这一段。
-          ValueListenableBuilder<String>(
-            valueListenable: _statusTrafficNotifier,
-            builder: (context, traffic, _) {
-              final latencyOk = latencyText != "—" &&
-                  latencyText != "-1" &&
-                  latencyText.isNotEmpty;
-              if (!latencyOk || traffic.isEmpty) {
-                return const SizedBox.shrink();
-              }
-              return Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // karing-v2：延迟与流量之间也加一条分隔线（aa 2026-12-09：
-                  // 跟两栏之间的那条一样，1px 竖线、高 20px、边框色，
-                  // 线后留 12px 再接流量文字）。分隔线放在流量这段里，
-                  // 跟着流量一起换行，不会单独飘到一行。
-                  Container(
-                    width: 1,
-                    height: 20,
-                    color: ThemeDefine.webBorder(context),
-                  ),
-                  const SizedBox(width: 12),
-                  Text(
-                    traffic,
-                    style: TextStyle(
-                      fontSize: ThemeDefine.scaledFontSize(13),
-                      fontWeight: ThemeDefine.kFontWeightSecondary,
-                      color: ThemeDefine.webDim(context),
+          Row(
+            children: [
+              Tooltip(
+                message: stateTooltip,
+                child: Semantics(
+                  label: stateTooltip,
+                  button: true,
+                  enabled: !working,
+                  toggled: connected,
+                  child: IconButton(
+                    tooltip: stateTooltip,
+                    focusNode: _focusNodeSwitch,
+                    iconSize: shieldSize,
+                    padding: EdgeInsets.zero,
+                    constraints: BoxConstraints(
+                      minWidth: shieldSize + 10,
+                      minHeight: shieldSize + 10,
                     ),
+                    style: IconButton.styleFrom(
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: working
+                        ? null
+                        : () async {
+                            _working = true;
+                            await onTapToggle("switch");
+                            _working = false;
+                            setState(() {});
+                          },
+                    icon: working
+                        ? RepaintBoundary(
+                            child: Rotation(
+                              child: Icon(
+                                CupertinoIcons.checkmark_shield,
+                                size: shieldSize,
+                                color: Colors.red,
+                              ),
+                            ),
+                          )
+                        : _ShieldIcon(
+                            connected: connected,
+                            size: shieldSize,
+                          ),
                   ),
-                  const SizedBox(width: 8),
-                ],
-              );
-            },
-          ),
-            Tooltip(
-              message: "测当前节点延迟",
-              child: IconButton(
-                icon: const Icon(Icons.bolt, size: 16),
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(
-                  minWidth: 28,
-                  minHeight: 20,
                 ),
-                // karing-v2：闪电按钮也要 shrinkWrap，同盾牌按钮
-                // （默认 padded 会按 48px 垫高，行高撑回 28+）。
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                onPressed: () => _tableKey.currentState?.testCurrentServer(),
               ),
-            ),
-              ],
-            ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: ValueListenableBuilder<String>(
+                  valueListenable: _statusTrafficNotifier,
+                  builder: (context, traffic, _) {
+                    final latencyOk =
+                        latencyText != "—" &&
+                        latencyText != "-1" &&
+                        latencyText.isNotEmpty;
+                    if (!latencyOk || traffic.isEmpty) {
+                      return const SizedBox.shrink();
+                    }
+                    return Text(
+                      traffic,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: ThemeDefine.scaledFontSize(13),
+                        fontWeight: ThemeDefine.kFontWeightSecondary,
+                        color: ThemeDefine.webDim(context),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              Tooltip(
+                message: "测当前节点延迟",
+                child: IconButton(
+                  icon: const Icon(Icons.bolt, size: 16),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 28,
+                    minHeight: 20,
+                  ),
+                  style: IconButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () =>
+                      _tableKey.currentState?.testCurrentServer(),
+                ),
+              ),
+            ],
+          ),
         ],
       ),
     );
@@ -3413,19 +3544,44 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
       }
       SettingManager.getConfig().setProxyMode(proxyModeName(mode));
       SettingManager.save();
-      onOutboundModeChanged(mode);
+      await onOutboundModeChanged(mode);
     }
     setState(() {});
+  }
+
+  // karing-v2: switch v2/ka rule type from mode menu, synced with
+  // diversion settings; restart service so it takes effect at once.
+  Future<void> _setRuleType(bool v2, {Mode mode = Mode.rule}) async {
+    final ruleSets = SettingManager.getConfig().ruleSets;
+    ruleSets.enableV2rayRouting = v2;
+    ruleSets.enableKaringDiversion = !v2;
+    SettingManager.setDirty(true);
+    SettingManager.save();
+    await _setOutboundMode(mode);
+    setState(() {});
+    if (await VPNService.getStarted()) {
+      await stop();
+      await start("switch", syncProxy: false);
+    }
+  }
+
+  Future<void> _setV2Scheme(String id) async {
+    final schemes = V2rayRoutingSchemes.loadSync();
+    schemes.currentSchemeId = id;
+    await V2rayRoutingSchemes.save();
+    // Global scheme opens the system proxy, others close ours
+    // (aa 2026-12-14); the scheme rules themselves stay as copied.
+    await _setRuleType(
+      true,
+      mode: id == V2rayRoutingSchemes.kPresetGlobalId
+          ? Mode.global
+          : Mode.rule,
+    );
   }
 
   /// karing-v2：顶栏 TUN 开关，复用 TunCard 的完整逻辑。
   Future<void> _onTunToggle(bool value) async {
     await TunCard.setEnabled(context, value, onValueChanged: onTunChanged);
-  }
-
-  /// karing-v2：顶栏系统代理开关（原 SystemProxyCard 的开关逻辑）。
-  Future<void> _onSystemProxyToggle(bool value) async {
-    await VPNService.setSystemProxy(value);
   }
 
   /// karing-v2：右侧栏。
@@ -3817,6 +3973,106 @@ class _BrandIconState extends State<_BrandIcon>
   }
 }
 
+/// Shield node switch icon (aa 2026-12-14, style B): green check
+/// shield with a dashed green ring rotating around it while the node
+/// is connected, so it is clear at a glance that the node is on and
+/// usable; red x shield when off.
+class _ShieldIcon extends StatefulWidget {
+  const _ShieldIcon({required this.connected, required this.size});
+
+  final bool connected;
+  final double size;
+
+  @override
+  State<_ShieldIcon> createState() => _ShieldIconState();
+}
+
+class _ShieldIconState extends State<_ShieldIcon>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    duration: const Duration(milliseconds: 3200),
+    vsync: this,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.connected) {
+      _controller.repeat();
+    }
+  }
+
+  @override
+  void didUpdateWidget(_ShieldIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.connected && !_controller.isAnimating) {
+      _controller.repeat();
+    } else if (!widget.connected && _controller.isAnimating) {
+      _controller.reset();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.connected) {
+      return Icon(
+        CupertinoIcons.xmark_shield,
+        size: widget.size,
+        color: Colors.red,
+      );
+    }
+    return SizedBox(
+      width: widget.size + 10,
+      height: widget.size + 10,
+      child: Stack(
+        alignment: Alignment.center,
+        clipBehavior: Clip.none,
+        children: [
+          RotationTransition(
+            turns: _controller,
+            child: CustomPaint(
+              size: Size(widget.size + 8, widget.size + 8),
+              painter: _DashedRingPainter(),
+            ),
+          ),
+          Icon(
+            CupertinoIcons.checkmark_shield,
+            size: widget.size,
+            color: Colors.green,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Dashed circle ring rotating around the connected shield.
+class _DashedRingPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = Colors.green
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.5
+      ..strokeCap = StrokeCap.round;
+    final rect = Offset.zero & size;
+    const dashCount = 10;
+    const sweep = 3.141592653589793 * 2 / dashCount;
+    for (int i = 0; i < dashCount; i++) {
+      canvas.drawArc(rect.deflate(1), i * sweep, sweep * 0.55, false, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
 /// karing-v2：模式地球图标（aa 2026-12-09：规则模式图标统一用预览图里
 /// 的网格地球图标 Icons.public；代理未启用蓝色、启用绿色并转动）。
 /// 停转时复位到 0 度，避免地球图标停在倾斜角度。
@@ -3914,7 +4170,6 @@ class _TopBarSwitch extends StatefulWidget {
     required this.getValue,
     required this.onChanged,
     this.pollOnWindows = false,
-    this.onLabelTap,
     this.vertical = false,
   });
 
@@ -3922,7 +4177,6 @@ class _TopBarSwitch extends StatefulWidget {
   final Future<bool> Function() getValue;
   final Future<void> Function(bool value) onChanged;
   final bool pollOnWindows;
-  final void Function()? onLabelTap;
   // karing-v2：竖排（aa 2026-12-09：左侧栏里标签和开关各占一行、
   // 不并排）。默认 false（置顶栏横排不变）。
   final bool vertical;
@@ -3942,7 +4196,7 @@ class _TopBarSwitchState extends State<_TopBarSwitch> {
     _refresh();
     // karing-v2：Windows 上系统代理可能被外部改掉，每秒轮询一次保持同步
     // （与原 SystemProxyCard 的做法一致）。
-    if (widget.pollOnWindows && Platform.isWindows) {
+    if (widget.pollOnWindows && (Platform.isWindows || Platform.isAndroid)) {
       _timer = Timer.periodic(const Duration(seconds: 1), (_) => _refresh());
     }
   }
@@ -3967,9 +4221,8 @@ class _TopBarSwitchState extends State<_TopBarSwitch> {
   @override
   Widget build(BuildContext context) {
     final labelWidget = InkWell(
-      onTap: widget.onLabelTap,
       borderRadius: BorderRadius.circular(4),
-      child: Text(widget.label, style: const TextStyle(fontSize: 13)),
+      child: Text(widget.label, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Color(0xFFFB8C00))),
     );
     // karing-v2：开关改成手绘迷你开关（原来 Switch.adaptive +
     // Transform.scale(0.7) 是错的：M3 原生开关布局约 60×48、轨道
