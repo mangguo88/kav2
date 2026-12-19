@@ -3162,6 +3162,8 @@ class ServerTableCardState extends State<ServerTableCard> {
   _LatencySortMode _latencySortMode = _LatencySortMode.none;
   List<ProxyConfig> _originalOrder = [];
   String _testingTag = "";
+  // karing-v2：正在测延迟的节点集合，延迟格显示转圈圈（aa 2026-12-19）。
+  final Set<String> _testingTags = {};
   String _selectedTag = "";
   // karing-v2：表格行悬停的 tag（aa 2026-12-09：点节点后行变黑、鼠
   // 标离开才变绿——InkWell 的 hover 遮罩在点选前就按旧色生成、点选
@@ -3250,6 +3252,7 @@ class ServerTableCardState extends State<ServerTableCard> {
   void _clearLatency(Iterable<ProxyConfig> servers) {
     for (final server in servers) {
       server.latency = "";
+      _testingTags.add(server.tag);
     }
     if (mounted) {
       setState(() {});
@@ -3319,6 +3322,12 @@ class ServerTableCardState extends State<ServerTableCard> {
         return;
       }
       setState(() {
+        if (finish && tag.isNotEmpty) {
+          _testingTags.remove(tag);
+        }
+        if (finish && groupid.isEmpty && tag.isEmpty) {
+          _testingTags.clear();
+        }
         if (finish && _testingTag == tag) {
           _testingTag = "";
         }
@@ -3601,6 +3610,7 @@ class ServerTableCardState extends State<ServerTableCard> {
     final errors = results.nonNulls.toList();
     if (results.isNotEmpty && errors.length == results.length) {
       setState(() {
+        _testingTags.clear();
         _setTestingAll(false);
       });
       // karing-v2：全部排队失败时不会有全部测完的回调，这里直接把
@@ -3675,6 +3685,7 @@ class ServerTableCardState extends State<ServerTableCard> {
     }
     if (err != null) {
       setState(() {
+        _testingTags.clear();
         _setTestingAll(false);
       });
       // karing-v2：测试没排队成功时不会有全部测完的回调，这里直接
@@ -7411,7 +7422,8 @@ class ServerTableCardState extends State<ServerTableCard> {
       server.latency,
       context,
     );
-    final isTesting = _testingTag == server.tag;
+    final isTesting =
+        _testingTag == server.tag || _testingTags.contains(server.tag);
     // karing-v2：延迟数字放在 32px 定宽格里左对齐（aa 2026-12-08：
     // 数字左边缘与表头测延迟图标图形同一起点；⚡ 移到格子后面、与
     // 标题排序图标同 x，刚好留出 4 位数的位置；之前 ⚡ 紧贴数字、
@@ -7426,17 +7438,26 @@ class ServerTableCardState extends State<ServerTableCard> {
           // 32px 只能显示到百位三位数）；⚡ 框起点 10+44+2=56，
           // 表头排序框间隔同步改 26，仍与 ⚡ 对齐。
           width: 44,
-          child: Text(
-            text,
+          child: isTesting
+              ? const Align(
+                  alignment: Alignment.centerLeft,
+                  child: SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                )
+              : Text(
+                  text,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.left,
-            style: TextStyle(
-              fontSize: ThemeDefine.scaledFontSize(14),
-              fontWeight: ThemeDefine.kFontWeightBody,
-              color: color,
-            ),
-          ),
+                  style: TextStyle(
+                    fontSize: ThemeDefine.scaledFontSize(14),
+                    fontWeight: ThemeDefine.kFontWeightBody,
+                    color: color,
+                  ),
+                ),
         ),
         const SizedBox(width: 2),
         SizedBox(
@@ -8137,7 +8158,8 @@ class ServerTableCardState extends State<ServerTableCard> {
     final accent = ThemeDefine.accentColor(context);
     final (latencyText, latencyColor) =
         ServerTableCard.latencyStyleOf(server.latency, context);
-    final isTesting = _testingTag == server.tag;
+    final isTesting =
+        _testingTag == server.tag || _testingTags.contains(server.tag);
     final Color textColor = selected
         ? ThemeDefine.selectedTextColor(context)
         : ThemeDefine.bodyTextColor(context);
@@ -8289,14 +8311,20 @@ class ServerTableCardState extends State<ServerTableCard> {
               ),
               Row(
                 children: [
-                  Text(
-                    latencyText,
-                    style: TextStyle(
-                      fontSize: ThemeDefine.scaledFontSize(14),
-                      fontWeight: ThemeDefine.kFontWeightBody,
-                      color: latencyColor,
-                    ),
-                  ),
+                  isTesting
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Text(
+                          latencyText,
+                          style: TextStyle(
+                            fontSize: ThemeDefine.scaledFontSize(14),
+                            fontWeight: ThemeDefine.kFontWeightBody,
+                            color: latencyColor,
+                          ),
+                        ),
                   const Spacer(),
                   SizedBox(
                     width: 24,
