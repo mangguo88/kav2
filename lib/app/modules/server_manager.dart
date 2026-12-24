@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/widgets.dart';
 import 'package:kav2/app/local_services/vpn_service.dart';
 import 'package:kav2/app/modules/board_provider_manager.dart';
@@ -399,6 +400,7 @@ class ServerUse {
 
 class TestOutboundPair {
   String groupid = "";
+  String tag = "";
   bool running = false;
 }
 
@@ -623,6 +625,7 @@ class ServerManager {
               outboundDns: item.outboundDns,
               preferOutboundDns: item.preferOutboundDns,
               removeRealityX25519MLKEM768: item.removeRealityX25519MLKEM768,
+              preSocksPort: item.preSocksPort,
             );
           } catch (err, _) {
             Log.w(
@@ -893,21 +896,30 @@ class ServerManager {
       _serverConfig.items.insert(0, item);
       return;
     }
-    String content = "";
-    try {
-      content = await File(filePath).readAsString();
-      if (content.isNotEmpty) {
-        var config = jsonDecode(content);
+    // karing-v2 防丢：主文件损坏/为空时回退 .bak，绝不以空数据
+    // 启动后再保存覆盖原文件（aa 2026-12-21 节点被清空）。
+    for (String path in [filePath, "$filePath.bak"]) {
+      try {
+        String content = await File(path).readAsString();
+        if (content.isEmpty) {
+          continue;
+        }
+        // karing-v2：大节点文件 JSON 解析挪后台 isolate，不卡 UI 线程
+        // （aa 2026-12-20 启动优化）。
+        var config = content.length > 65536
+            ? await compute(jsonDecode, content)
+            : jsonDecode(content);
         _serverConfig.fromJson(config);
         int index = 0;
         for (var item in _serverConfig.items) {
           item.index = index++;
         }
+        return;
+      } catch (err, stacktrace) {
+        Log.w(
+          "ServerManager.loadServerConfig exception $path ${err.toString()}",
+        );
       }
-    } catch (err, stacktrace) {
-      Log.w(
-        "ServerManager.loadServerConfig exception $filePath ${err.toString()}",
-      );
     }
   }
 
@@ -929,7 +941,9 @@ class ServerManager {
     try {
       content = await File(filePath).readAsString();
       if (content.isNotEmpty) {
-        var config = jsonDecode(content);
+        var config = content.length > 65536
+            ? await compute(jsonDecode, content)
+            : jsonDecode(content);
         _diversionGroupConfig.fromJson(config);
         var sitecodesHashCode = await RulesetCodesUtils.siteCodesHashCode();
         for (var item in _diversionGroupConfig.items) {
@@ -1030,7 +1044,7 @@ class ServerManager {
       _remoteReloading.removeWhere((element) => element == groupid);
       _remoteTrafficReloading.removeWhere((element) => element == groupid);
       _testingOutboundServerLatency.removeWhere(
-        (key, value) => removeGroupIds.contains(key),
+        (key, value) => removeGroupIds.contains(value.groupid),
       );
       for (var i = 0; i < _use.fav.length; ++i) {
         if (_use.fav[i].groupid == groupid) {
@@ -1335,8 +1349,9 @@ class ServerManager {
         for (int i = 0; i < item.testLatency.length; ++i) {
           TestOutboundPair pair = TestOutboundPair();
           pair.groupid = item.groupid;
+          pair.tag = item.testLatency[i];
           pair.running = false;
-          _testingOutboundServerLatency[item.testLatency[i]] = pair;
+          _testingOutboundServerLatency["${item.groupid}|${pair.tag}"] = pair;
           item.testLatency.removeAt(i);
           --i;
           if (_testingOutboundServerLatency.length >= maxTestLatency) {
@@ -1351,8 +1366,9 @@ class ServerManager {
           }
           TestOutboundPair pair = TestOutboundPair();
           pair.groupid = item.groupid;
+          pair.tag = item.testLatencyIndepends[i];
           pair.running = false;
-          _testingOutboundServerLatency[item.testLatencyIndepends[i]] = pair;
+          _testingOutboundServerLatency["${item.groupid}|${pair.tag}"] = pair;
           item.testLatencyIndepends.removeAt(i);
           --i;
           if (_testingOutboundServerLatency.length >= maxTestLatency) {
@@ -1403,12 +1419,12 @@ class ServerManager {
     var testOutboundServerLatencying = {};
     testOutboundServerLatencying.addAll(_testingOutboundServerLatency);
 
-    testOutboundServerLatencying.forEach((tag, value) {
+    testOutboundServerLatencying.forEach((key, value) {
       if (value.running) {
         return;
       }
       value.running = true;
-      _testOutboundLatencyForServer(tag, value.groupid);
+      _testOutboundLatencyForServer(value.tag, value.groupid);
     });
   }
 
@@ -1417,7 +1433,7 @@ class ServerManager {
   }
 
   static bool isTestOutboundServerLatencying(String groupid, String tag) {
-    final pair = _testingOutboundServerLatency[tag];
+    final pair = _testingOutboundServerLatency["$groupid|$tag"];
     if (pair == null) {
       return false;
     }
@@ -1440,7 +1456,7 @@ class ServerManager {
   ) async {
     ServerConfigGroupItem? item = getByGroupId(groupid);
     if (item == null) {
-      _testingOutboundServerLatency.remove(tag);
+      _testingOutboundServerLatency.remove("$groupid|$tag");
       _onEventTestOutboundLatency.forEach((key, valueCallback) {
         valueCallback(groupid, tag, false, false);
       });
@@ -1449,7 +1465,7 @@ class ServerManager {
     }
     ProxyConfig? config = item.getByTag(tag);
     if (config == null) {
-      _testingOutboundServerLatency.remove(tag);
+      _testingOutboundServerLatency.remove("$groupid|$tag");
       _onEventTestOutboundLatency.forEach((key, valueCallback) {
         valueCallback(groupid, tag, false, false);
       });
@@ -1459,7 +1475,7 @@ class ServerManager {
 
     String disableKey = ServerUse.getDisableKey(config);
     if (_use.disable.contains(disableKey)) {
-      _testingOutboundServerLatency.remove(tag);
+      _testingOutboundServerLatency.remove("$groupid|$tag");
       _onEventTestOutboundLatency.forEach((key, valueCallback) {
         valueCallback(groupid, tag, false, false);
       });
@@ -1477,6 +1493,23 @@ class ServerManager {
         url: settings.urlTest,
       );
       if (result.error == null) {
+        // karing-v2：冷测预热（aa 2026-12-20），第一次含 DNS+握手+TLS
+        // 偏高，成功后再测一次取较小值，更接近 v2rayN 的数值。
+        var second = await ClashApi.getDelay(
+          settings.proxy.controlPort,
+          tag,
+          settings.urlTestTimeout,
+          url: settings.urlTest,
+        );
+        if (second.error == null) {
+          int? firstDelay = int.tryParse(result.data ?? "");
+          int? secondDelay = int.tryParse(second.data ?? "");
+          if (firstDelay != null &&
+              secondDelay != null &&
+              secondDelay < firstDelay) {
+            result = second;
+          }
+        }
         if (settings.latencyCheckResoveIP) {
           ReturnResult<HttpRequestResponse> httpresult =
               await ClashApi.getHttpRequestByProxy(
@@ -1495,11 +1528,11 @@ class ServerManager {
 
     // karing-v2：记下这次手动测试完成的时间（成功失败都记），供
     // updateLatencyByHistory 跳过 60 秒内刚测过的节点。
-    _manualLatencyAt[tag] = DateTime.now();
+    _manualLatencyAt["$groupid|$tag"] = DateTime.now();
 
     if (result.error != null) {
       updateByDelayResult({"err": result.error!.message}, config);
-      _testingOutboundServerLatency.remove(tag);
+      _testingOutboundServerLatency.remove("$groupid|$tag");
       _onEventTestOutboundLatency.forEach((key, valueCallback) {
         valueCallback(groupid, tag, false, false);
       });
@@ -1517,7 +1550,7 @@ class ServerManager {
         "_testOutboundLatencyForServer exception $groupid $tag ${config.server} ${err.toString()} ",
       );
     }
-    _testingOutboundServerLatency.remove(tag);
+    _testingOutboundServerLatency.remove("$groupid|$tag");
     _onEventTestOutboundLatency.forEach((key, valueCallback) {
       valueCallback(groupid, tag, false, false);
     });
@@ -1528,9 +1561,11 @@ class ServerManager {
 
   static void updateByDelay(String delay, ProxyConfig config) {
     config.latency = delay;
+    config.latencyTime = DateTime.now().millisecondsSinceEpoch;
     if (config.raw != null) {
       config.raw["groupid"] = config.groupid;
       config.raw["latency"] = config.latency;
+      config.raw["latency_time"] = config.latencyTime;
       config.raw["attach"] = config.attach;
       config.raw["outlet_ip"] = config.outletip;
       config.raw["outlet_region"] = config.outletregion;
@@ -1548,10 +1583,12 @@ class ServerManager {
       // 就把节点从分组里永久删除。现在失败只存 -1，错误文本只进日志。
       config.latency = "-1";
     }
+    config.latencyTime = DateTime.now().millisecondsSinceEpoch;
 
     if (config.raw != null) {
       config.raw["groupid"] = config.groupid;
       config.raw["latency"] = config.latency;
+      config.raw["latency_time"] = config.latencyTime;
       config.raw["attach"] = config.attach;
       config.raw["outlet_ip"] = config.outletip;
       config.raw["outlet_region"] = config.outletregion;
@@ -1619,6 +1656,11 @@ class ServerManager {
     List<String> outboundDns = const [],
     bool preferOutboundDns = false,
     bool removeRealityX25519MLKEM768 = true,
+    String convertTarget = "",
+    String prevProfile = "",
+    String nextProfile = "",
+    int preSocksPort = 0,
+    bool enableUpdate = true,
   }) async {
     ServerConfigGroupItem item = ServerConfigGroupItem();
     ServerDiversionGroupItem diversionGroupItem = ServerDiversionGroupItem();
@@ -1650,6 +1692,11 @@ class ServerManager {
     //item.outboundDns = outboundDns.toList();
     item.preferOutboundDns = preferOutboundDns;
     item.removeRealityX25519MLKEM768 = removeRealityX25519MLKEM768;
+    item.convertTarget = convertTarget;
+    item.prevProfile = prevProfile;
+    item.nextProfile = nextProfile;
+    item.preSocksPort = preSocksPort;
+    item.enableUpdate = enableUpdate;
     item.updateDuration = duration;
 
     diversionGroupItem.groupid = item.groupid;
@@ -1717,6 +1764,16 @@ class ServerManager {
             ? item.outboundDns.toList()
             : outboundDns.toList();
         exist.removeRealityX25519MLKEM768 = item.removeRealityX25519MLKEM768;
+        exist.convertTarget = item.convertTarget;
+        exist.prevProfile = item.prevProfile;
+        exist.nextProfile = item.nextProfile;
+        exist.preSocksPort = item.preSocksPort;
+        exist.enableUpdate = item.enableUpdate;
+        exist.reloadAfterProfileUpdate = item.reloadAfterProfileUpdate;
+        exist.testLatencyAfterProfileUpdate =
+            item.testLatencyAfterProfileUpdate;
+        exist.testLatencyAutoRemove = item.testLatencyAutoRemove;
+        exist.proxyFilter = item.proxyFilter;
         if (duration != null) {
           exist.updateDuration = duration;
         }
@@ -1898,6 +1955,11 @@ class ServerManager {
     List<String> outboundDns = const [],
     bool preferOutboundDns = false,
     bool removeRealityX25519MLKEM768 = true,
+    String convertTarget = "",
+    String prevProfile = "",
+    String nextProfile = "",
+    int preSocksPort = 0,
+    bool enableUpdate = true,
   }) async {
     ReturnResult<ServerConfigGroupItem> result = await loadFrom(
       type,
@@ -1926,6 +1988,11 @@ class ServerManager {
       outboundDns: outboundDns,
       preferOutboundDns: preferOutboundDns,
       removeRealityX25519MLKEM768: removeRealityX25519MLKEM768,
+      convertTarget: convertTarget,
+      prevProfile: prevProfile,
+      nextProfile: nextProfile,
+      preSocksPort: preSocksPort,
+      enableUpdate: enableUpdate,
     );
 
     return result;
@@ -2641,6 +2708,7 @@ class ServerManager {
       outboundDns: item.outboundDns,
       preferOutboundDns: item.preferOutboundDns,
       removeRealityX25519MLKEM768: item.removeRealityX25519MLKEM768,
+      preSocksPort: item.preSocksPort,
     );
     _remoteReloading.remove(groupid);
     if (result.error != null) {
@@ -2726,6 +2794,7 @@ class ServerManager {
         outboundDns: item.outboundDns,
         preferOutboundDns: item.preferOutboundDns,
         removeRealityX25519MLKEM768: item.removeRealityX25519MLKEM768,
+        preSocksPort: item.preSocksPort,
       );
       _remoteReloading.remove(groupid);
       if (result.error != null) {
@@ -2898,7 +2967,7 @@ class ServerManager {
             if (value != null) {
               // karing-v2：60 秒内刚手动测过的节点不参与历史回填，
               // 否则 urltest 的旧历史会把刚测出的新延迟盖回去。
-              final markedAt = _manualLatencyAt[config.tag];
+              final markedAt = _manualLatencyAt["${item.groupid}|${config.tag}"];
               if (markedAt != null &&
                   DateTime.now().difference(markedAt).inSeconds < 60) {
                 continue;
@@ -3200,6 +3269,99 @@ class ServerManager {
       return error;
     } catch (err) {
       return ReturnResultError(err.toString());
+    }
+  }
+
+  /// karing-v2：导入到指定分组（aa 2026-12-22）：只把备份包里
+  /// 我的配置的节点合并进指定分组（重名加后缀），不覆盖其他分组。
+  static Future<ReturnResultError?> importServersToGroup(
+    String zipPath,
+    String targetGroupId,
+  ) async {
+    var valid = await BackupAndSyncUtils.validZip(zipPath);
+    if (valid != null) {
+      return valid;
+    }
+    ServerConfigGroupItem? target;
+    for (var item in _serverConfig.items) {
+      if (item.groupid == targetGroupId) {
+        target = item;
+        break;
+      }
+    }
+    if (target == null) {
+      return ReturnResultError("找不到指定分组");
+    }
+    String dir = await PathUtils.cacheDir();
+    String tmpDir = path.join(
+      dir,
+      "import_group_${DateTime.now().millisecondsSinceEpoch}",
+    );
+    await Directory(tmpDir).create(recursive: true);
+    try {
+      var error = await ZipUtils.unzip(
+        zipPath,
+        tmpDir,
+        whiteList: {PathUtils.subscribeFileName()},
+      );
+      if (error != null) {
+        return error;
+      }
+      File file = File(path.join(tmpDir, PathUtils.subscribeFileName()));
+      if (!await file.exists()) {
+        return ReturnResultError("备份包里没有我的配置");
+      }
+      String content = await file.readAsString();
+      if (content.isEmpty) {
+        return ReturnResultError("备份包里我的配置为空");
+      }
+      ServerConfig imported = ServerConfig();
+      imported.fromJson(jsonDecode(content));
+      final existing = target.servers.map((e) => e.tag).toSet();
+      int added = 0;
+      for (var group in imported.items) {
+        for (var server in group.servers) {
+          var cloned = server.clone();
+          if (cloned.raw != null) {
+            cloned.raw = jsonDecode(jsonEncode(cloned.raw));
+          }
+          var tag = cloned.tag;
+          var n = 2;
+          while (existing.contains(tag)) {
+            tag = "${cloned.tag} $n";
+            n++;
+          }
+          cloned.tag = tag;
+          if (cloned.raw is Map) {
+            (cloned.raw as Map)["tag"] = tag;
+          }
+          cloned.groupid = targetGroupId;
+          cloned.index = target.servers.length;
+          target.servers.add(cloned);
+          existing.add(tag);
+          added++;
+        }
+      }
+      if (added == 0) {
+        return ReturnResultError("备份包里没有可导入的节点");
+      }
+      setDirty(true);
+      await saveServerConfig();
+      var list = _onEventReloadFromZip.values.toList();
+      for (var callback in list) {
+        try {
+          await callback();
+        } catch (err, _) {
+          Log.w("importServersToGroup callback exception ${err.toString()}");
+        }
+      }
+      return null;
+    } catch (err, _) {
+      return ReturnResultError(err.toString());
+    } finally {
+      try {
+        await Directory(tmpDir).delete(recursive: true);
+      } catch (_) {}
     }
   }
 

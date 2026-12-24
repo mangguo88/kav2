@@ -1,5 +1,6 @@
 // ignore_for_file: unused_catch_stack, empty_catches
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -25,6 +26,8 @@ import 'package:kav2/app/utils/proxy_conf_utils.dart';
 import 'package:kav2/app/utils/ruleset_codes_utils.dart';
 import 'package:kav2/app/utils/singbox_config_builder.dart';
 import 'package:kav2/app/utils/windows_system_proxy.dart';
+import 'package:kav2/app/utils/xray_config_builder.dart';
+import 'package:kav2/app/utils/xray_core_manager.dart';
 import 'package:launch_at_startup/launch_at_startup.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:tuple/tuple.dart';
@@ -45,6 +48,111 @@ class VPNService {
   static ProxyConfig _current = ProxyConfig();
   static bool _runAsAdmin = false;
   static List<String> _abis = [];
+  // karing-v2 (aa 2026-12-19): core keepalive watchdog. _wantRunning
+  // is the user's intent: set on successful start/restart, cleared
+  // by stop() (manual stop never auto-restarts). Unexpected
+  // disconnect while intent is on restarts the core, max 3 tries
+  // with backoff, then gives up instead of looping forever.
+  static bool _wantRunning = false;
+  static int _watchdogTries = 0;
+  static bool _operationInProgress = false;
+  static Timer? _watchdogTimer;
+  static DateTime? _lastWatchdogRestartAt;
+  static Timer? _healthTimer;
+  static int _healthFailures = 0;
+  static bool _inWatchdogRestart = false;
+
+  // karing-v2 (aa 2026-12-19): only a real core process exit (or an
+  // Android native disconnect) may trigger the watchdog. Explicit
+  // stop()/restart() disconnects carry reason=stop and are ignored,
+  // so direct traffic is never interrupted by keepalive while the
+  // core is alive. Debounce: wait, then re-check the core is really
+  // down before restarting; at most one restart per 30s, max 3.
+  static void _scheduleWatchdogRestart(Map<String, String> params) {
+    final reason = params['reason'] ?? '';
+    if (reason == 'user_stop') {
+      // Android notification/revoke manual stop: user intent off.
+      _wantRunning = false;
+      return;
+    }
+    if (reason != 'process_exit' && reason != 'native' && reason != 'fake_death') {
+      return;
+    }
+    if (!_wantRunning || _operationInProgress) {
+      return;
+    }
+    if (_watchdogTimer?.isActive ?? false) {
+      return;
+    }
+    if (_watchdogTries >= 3) {
+      Log.w("VPNService watchdog: giving up after 3 restarts");
+      _wantRunning = false;
+      return;
+    }
+    final last = _lastWatchdogRestartAt;
+    if (last != null &&
+        DateTime.now().difference(last) < const Duration(seconds: 30)) {
+      // karing-v2: do not drop the retry on debounce (that capped
+      // keepalive at 1 try); re-check after the remaining window.
+      final remain =
+          const Duration(seconds: 30) - DateTime.now().difference(last);
+      Log.w("VPNService watchdog: restart deferred "
+          "${remain.inSeconds}s (30s debounce)");
+      _watchdogTimer = Timer(remain, () => _scheduleWatchdogRestart(params));
+      return;
+    }
+    Log.w("VPNService watchdog: core down reason=$reason "
+        "exit_code=${params['exit_code'] ?? '-'}; verifying in 3s");
+    _watchdogTimer = Timer(const Duration(seconds: 3), () async {
+      if (!_wantRunning || _operationInProgress) {
+        return;
+      }
+      if (reason != 'fake_death' && await getStarted()) {
+        Log.w("VPNService watchdog: core is back, no restart");
+        return;
+      }
+      if (reason == 'fake_death' &&
+          await FlutterVpnService.probeClashApiAlive()) {
+        // API recovered during the verify window: it was a slow
+        // core under load, not a hung one. Never kill a live core.
+        Log.w("VPNService watchdog: Clash API back, no restart");
+        _healthFailures = 0;
+        return;
+      }
+      _watchdogTries++;
+      _lastWatchdogRestartAt = DateTime.now();
+      Log.w("VPNService watchdog: restarting core "
+          "($_watchdogTries/3)");
+      if (reason == 'fake_death') {
+        // Hung core: process alive but Clash API dead. Kill it first
+        // (without clearing user intent), then start fresh.
+        await FlutterVpnService.stop();
+      }
+      _inWatchdogRestart = true;
+      final err = await start(const Duration(seconds: 30));
+      _inWatchdogRestart = false;
+      if (err == null) {
+        // Do not reset _watchdogTries here: a core that keeps
+        // "dying" must hit the 3-restart cap instead of looping
+        // forever (runtime/connections resetting every cycle).
+        // Manual start/restart resets the counter.
+        // The disconnected handler cleaned the system proxy; put it
+        // back the same way restart() does, else the browser stops
+        // being captured after a watchdog restart.
+        if (Platform.isWindows &&
+            SettingManager.getConfig().proxy.autoSetSystemProxy) {
+          await setSystemProxy(
+            SettingManager.getConfig().proxyMode !=
+                SettingConfig.proxyModeDirect,
+          );
+        }
+        Log.w("VPNService watchdog: core restarted ok");
+      } else {
+        Log.w("VPNService watchdog: restart failed ${err.message}");
+        _scheduleWatchdogRestart(params);
+      }
+    });
+  }
 
   static final List<
           void Function(
@@ -85,12 +193,47 @@ class VPNService {
         }
       }
 
+      if (state == FlutterVpnServiceState.disconnected) {
+        _scheduleWatchdogRestart(params);
+      }
       for (var callback in onEventStateChanged) {
         callback(state, params);
       }
     });
 
     await _prepareConfig();
+
+    if (Platform.isWindows) {
+      // karing-v2: fake-death probe. Process/port state alone kept
+      // the shield green while the core was hung; verify the Clash
+      // API answers, 3 consecutive failures = hung core, watchdog
+      // restarts it (direct traffic only breaks at that moment).
+      _healthTimer?.cancel();
+      // 10s interval, 6 consecutive failures (~60s of silence)
+      // before calling it hung. The old 5s x 3 with a 1s
+      // /connections timeout misjudged a busy core (video load)
+      // as dead and restarted it in a loop.
+      _healthTimer = Timer.periodic(const Duration(seconds: 10), (_) async {
+        if (!_wantRunning || _operationInProgress) {
+          _healthFailures = 0;
+          return;
+        }
+        if (!await getStarted()) {
+          _healthFailures = 0;
+          return;
+        }
+        if (await FlutterVpnService.probeClashApiAlive()) {
+          _healthFailures = 0;
+          return;
+        }
+        _healthFailures++;
+        Log.w("VPNService health probe failed $_healthFailures/6");
+        if (_healthFailures >= 6) {
+          _healthFailures = 0;
+          _scheduleWatchdogRestart(const {'reason': 'fake_death'});
+        }
+      });
+    }
 
     //await setDefaultOutbound();
 
@@ -297,6 +440,15 @@ class VPNService {
   }
 
   static Future<ReturnResultError?> restart(Duration timeout) async {
+    _operationInProgress = true;
+    try {
+      return await _restartInner(timeout);
+    } finally {
+      _operationInProgress = false;
+    }
+  }
+
+  static Future<ReturnResultError?> _restartInner(Duration timeout) async {
     var started = await getStarted();
     if (!started) {
       return null;
@@ -402,11 +554,28 @@ class VPNService {
             SettingConfig.proxyModeDirect,
       );
     }
-
+    _wantRunning = true;
+    _watchdogTries = 0;
     return null;
   }
 
   static Future<ReturnResultError?> start(Duration timeout) async {
+    _operationInProgress = true;
+    try {
+      final err = await _startInner(timeout);
+      if (err == null) {
+        _wantRunning = true;
+        if (!_inWatchdogRestart) {
+          _watchdogTries = 0;
+        }
+      }
+      return err;
+    } finally {
+      _operationInProgress = false;
+    }
+  }
+
+  static Future<ReturnResultError?> _startInner(Duration timeout) async {
     // Android: stop old core first, else wrong-state / port-in-use.
     // stop() clears the proxy flag, so preserve the caller's intent
     // across it or a restart would silently turn the proxy switch off.
@@ -503,6 +672,9 @@ class VPNService {
   // 代理也认成自己的、顺手清掉，系统代理一关 v2ray 就断了。
   // 启动时 KAV2 本来就没连过，没资格动代理；只杀进程、不清代理。
   static Future<void> stop({bool clearSystemProxy = true}) async {
+    _wantRunning = false;
+    _watchdogTimer?.cancel();
+    _watchdogTries = 0;
     if (Platform.isIOS || Platform.isMacOS) {
       await FlutterVpnService.setAlwaysOn(false);
     }
@@ -512,6 +684,9 @@ class VPNService {
       await setSystemProxy(false);
     }
     await FlutterVpnService.stop();
+    if (Platform.isWindows) {
+      await XrayCoreManager.stop();
+    }
 
     if (Platform.isWindows) {
       await uninstall();
@@ -1171,6 +1346,103 @@ class VPNService {
             .map((e) => Tuple2(e.item1, e.item2))
             .toList();
 
+    // karing-v2: Xray 内核切换第一期（Windows，aa 2026-12-17）。
+    // 当前节点选 Xray 时先拉起 xray.exe，sing-box 里该节点出站换成
+    // socks 指向 xray 本地入站；分流/TUN/入站端口仍归 sing-box，
+    // 全局+TUN 也走这条串联。没选 Xray 就停掉旧 xray 进程。
+    // karing-v2：负载均衡（aa 2026-12-19 单独设置项）。当前出站是
+    // 负载均衡组时拉起 xray balancer，sing-box 里 policy-<别名> 出站
+    // 换成 socks 指向 xray 本地入站（同单节点 Xray 串联）。
+    // karing-v2: every load-balance group in the config (current or
+    // referenced by diversion rules) runs on a real Xray balancer,
+    // not silently as urltest. One xray process, one socks inbound
+    // per group, combined with a single Xray current node if any.
+    final lbGroups = PolicyGroups.loadSync()
+        .groups
+        .where(PolicyGroups.isLoadBalance)
+        .where((g) =>
+            allOutboundsTags.contains(PolicyGroups.tagFor(g.remark)))
+        .toList();
+    // karing-v2: group custom Socks port set -> current node runs on
+    // Xray (v2rayN custom-config semantics), socks inbound uses it.
+    final currentGroupForSocks =
+        ServerManager.getByGroupId(currentServer.groupid);
+    final forceXrayBySocksPort =
+        currentGroupForSocks != null && currentGroupForSocks.preSocksPort > 0;
+    if (forceXrayBySocksPort &&
+        !XrayConfigBuilder.supportsType(currentServer.type)) {
+      return ReturnResultError(
+          "自定义配置的Socks端口已设置，将使用Xray，但当前节点协议 Xray 不支持，请清空该端口或换节点",
+          report: false);
+    }
+    final singleXray =
+        (XrayCoreManager.useXray(currentServer) || forceXrayBySocksPort)
+            ? currentServer
+            : null;
+    if (lbGroups.isNotEmpty || singleXray != null) {
+      if (!Platform.isWindows) {
+        return ReturnResultError(
+            "负载均衡/Xray 内核第一期只支持 Windows，安卓请改用 sing_box 节点",
+            report: false);
+      }
+      final loadBalances = <String, List<ProxyConfig>>{};
+      for (final g in lbGroups) {
+        final servers = <ProxyConfig>[];
+        for (final tag in PolicyGroups.effectiveTags(g, allOutboundsTags)) {
+          final pc = ServerManager.getConfig().getByTag(tag);
+          if (pc != null) servers.add(pc);
+        }
+        loadBalances[g.remark] = servers;
+      }
+      final (xrayErr, lbPorts, singlePort) =
+          await XrayCoreManager.startCombined(
+        single: singleXray,
+        loadBalances: loadBalances,
+      );
+      if (xrayErr != null) {
+        return ReturnResultError(xrayErr, report: false);
+      }
+      Map<String, dynamic> socksOut(String tag, int port) => {
+            "type": "socks",
+            "tag": tag,
+            "server": "127.0.0.1",
+            "server_port": port,
+            "version": "5",
+          };
+      for (final entry in lbPorts.entries) {
+        final lbTag = PolicyGroups.tagFor(entry.key);
+        final outbound = socksOut(lbTag, entry.value);
+        var replaced = false;
+        for (var i = 0; i < allOutbounds.item2.length; i++) {
+          final o = allOutbounds.item2[i];
+          if (o is Map && o["tag"] == lbTag) {
+            allOutbounds.item2[i] = outbound;
+            replaced = true;
+          }
+        }
+        if (!replaced) {
+          allOutbounds.item2.add(outbound);
+          allOutboundsTags.add(lbTag);
+        }
+        if (currentServer.groupid == ServerManager.getPolicyGroupId() &&
+            currentServer.tag == entry.key) {
+          selectOutbound = outbound;
+        }
+      }
+      if (singleXray != null) {
+        final outbound = socksOut(currentServer.tag, singlePort);
+        for (var i = 0; i < allOutbounds.item2.length; i++) {
+          final o = allOutbounds.item2[i];
+          if (o is Map && o["tag"] == currentServer.tag) {
+            allOutbounds.item2[i] = outbound;
+          }
+        }
+        selectOutbound = outbound;
+      }
+    } else if (Platform.isWindows) {
+      await XrayCoreManager.stop();
+    }
+
     // karing-v2：v2rayN 订阅分组设置（aa 2026-12-07）：前置/落地代理
     // （链式代理）。当前节点所在分组设了前置代理别名 / 落地代理别名时，
     // 按别名找节点组链：前置节点 → 当前节点 → 落地节点；sing-box 里用
@@ -1369,7 +1641,13 @@ class VPNService {
         outbounds,
         selectOutbound,
         allOutboundsTags,
-        setting.frontProxy,
+        // karing-v2: the chain-proxy UI writes chainProxy; generation
+        // used to read frontProxy, which nothing writes, so the chain
+        // never took effect. Feed chainProxy (legacy frontProxy only
+        // as fallback for old saved configs).
+        setting.chainProxy.isNotEmpty
+            ? setting.chainProxy
+            : setting.frontProxy,
         exportType);
 
     // karing-v2：my-tailscale 以 Endpoint 形态发进 config.endpoints

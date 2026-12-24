@@ -1,5 +1,6 @@
 // ignore_for_file: empty_catches
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -339,6 +340,11 @@ class SettingConfigItemWindow {
   static Size kMinWindowSize = Platform.isLinux
       ? const Size(400, 740)
       : const Size(400, 700);
+  // karing-v2：Win 默认打开宽度（aa 2026-12-23）：横向刚好显示
+  // 表格全部内容（延迟数值+图标完整露出），表格右边隔两个空格
+  // 宽度再显示右侧栏。左侧栏 64 + 表格 747 + 边距 + 间距 16 +
+  // 拖宽柄 8 + 右侧栏 240 ≈ 1080。
+  static const Size kDefaultWindowSize = Size(1080, 700);
   double x = 0;
   double y = 0;
   double width = 0;
@@ -1316,8 +1322,9 @@ class SettingConfigItemDNS {
       if (newDns.any((e) => e != SettingConfigItemDNS.kDNSLocal)) {
         newDns.remove(SettingConfigItemDNS.kDNSLocal);
       }
-      if (newDns.isEmpty) {
-        newDns.add(SettingConfigItemDNS.kDNSLocal);
+      if (newDns.isEmpty ||
+          newDns.every((e) => e == SettingConfigItemDNS.kDNSLocal)) {
+        newDns = ["udp://223.5.5.5"];
       }
     }
     return newDns;
@@ -2078,6 +2085,9 @@ class SettingConfig {
   void setProxyMode(String mode) {
     proxyMode = proxyModes.contains(mode) ? mode : proxyModeRule;
     proxyAll = proxyMode == proxyModeGlobal;
+    if (!proxyAll) {
+      tun.enable = false;
+    }
   }
   List<String> chainProxy = [];
   List<String> frontProxy = [];
@@ -2116,6 +2126,9 @@ class SettingConfig {
   String autoUpdateChannel = "stable"; //stable, beta
   bool checkByProxy = false;
   bool autoDownloadUpdatePkg = false;
+  // karing-v2：证书校验默认开启（aa 2026-12-20）；自签订阅打不开时
+  // 打开此开关放行不安全证书。
+  bool allowInsecureCertificate = false;
   String originSBProfile = "";
   int htmlBoardPort = htmlBoardPortDefault;
 
@@ -2171,6 +2184,7 @@ class SettingConfig {
     'auto_update_channel': autoUpdateChannel,
     'check_by_proxy': checkByProxy,
     'auto_download_udpate_pkg': autoDownloadUpdatePkg,
+    'allow_insecure_certificate': allowInsecureCertificate,
     'origin_sb_profile': originSBProfile,
     'html_board_port': htmlBoardPort,
   };
@@ -2263,6 +2277,9 @@ class SettingConfig {
           : proxyModeRule;
     }
     proxyAll = proxyMode == proxyModeGlobal;
+    if (!proxyAll) {
+      tun.enable = false;
+    }
     var chainProxy_ = map["chain_proxy"] ?? map["front_proxy"];
     if (chainProxy_ is String) {
       if (chainProxy_.isNotEmpty) {
@@ -2376,6 +2393,7 @@ class SettingConfig {
     checkByProxy =
         map["check_by_proxy"] ?? map["update_when_connected"] ?? false;
     autoDownloadUpdatePkg = map["auto_download_udpate_pkg"] ?? false;
+    allowInsecureCertificate = map["allow_insecure_certificate"] ?? false;
     originSBProfile = map["origin_sb_profile"] ?? "";
     htmlBoardPort = map["html_board_port"] ?? htmlBoardPortDefault;
   }
@@ -2417,7 +2435,9 @@ class SettingConfig {
   }
 
   static int maxLatencyCheckConcurrency() {
-    return PlatformUtils.isPC() ? 20 : 10;
+    // karing-v2：测延迟并发降下来（aa 2026-12-20），安卓 10 并发互抢
+    // 导致数值偏高；电脑 20->10，手机 10->5。
+    return PlatformUtils.isPC() ? 10 : 5;
   }
 }
 
@@ -2428,6 +2448,10 @@ class SettingManager {
   static Future<void> init({bool fromBackupRestore = false}) async {
     _fileSaver.setSavePath(await PathUtils.settingFilePath());
     await load();
+    // karing-v2: sync the automation whitelist to where the Android
+    // broadcast receiver reads it, so an already-saved whitelist
+    // takes effect without waiting for the next settings save.
+    await _syncAutomationWhitelist();
     // karing-v2: 恢复备份后也不强制开 TUN（默认关闭，aa 2026-12-12）。
 
     bool needSave = await parseConfig();
@@ -2520,7 +2544,35 @@ class SettingManager {
   }
 
   static Future<void> save() async {
+    // karing-v2: TUN only takes effect with global mode (aa
+    // 2026-12-16); never persist a tun.enable residual in non-global
+    // modes, whichever screen or import wrote it.
+    if (_config.proxyMode != SettingConfig.proxyModeGlobal) {
+      _config.tun.enable = false;
+    }
     await _fileSaver.saveAsJson(_config);
+    await _syncAutomationWhitelist();
+  }
+
+  // karing-v2: AutomationCommandReceiver (Android) cannot read the
+  // Flutter profile dir reliably, so mirror allowed_sender_packages
+  // into vpn_service.json in the setting file's directory and its
+  // parent (filesDir on Android, where the receiver looks).
+  static Future<void> _syncAutomationWhitelist() async {
+    if (!Platform.isAndroid) {
+      return;
+    }
+    try {
+      String settingPath = await PathUtils.settingFilePath();
+      Directory dir = File(settingPath).parent;
+      String content = jsonEncode({
+        'allowed_sender_packages': _config.allowedSenderPackages,
+      });
+      await File('${dir.path}/vpn_service.json')
+          .writeAsString(content, flush: true);
+      await File('${dir.parent.path}/vpn_service.json')
+          .writeAsString(content, flush: true);
+    } catch (err) {}
   }
 
   static SettingConfig getConfig() {
@@ -2531,8 +2583,20 @@ class SettingManager {
     _config.reset();
   }
 
+  static Timer? _saveTimer;
   static void setDirty(bool dirty) {
     _dirty = dirty;
+    if (dirty) {
+      // karing-v2: persist promptly instead of only on dispose, so a
+      // force-quit does not lose the change. Debounced 300ms.
+      _saveTimer?.cancel();
+      _saveTimer = Timer(const Duration(milliseconds: 300), () {
+        if (_dirty) {
+          _dirty = false;
+          save();
+        }
+      });
+    }
   }
 
   static bool getDirty() {

@@ -303,18 +303,43 @@ abstract final class FileUtils {
 // jsonEncode（自动调 toJson）后写文件，不存在父目录时先建目录。
 class FileSaver {
   String _savePath = "";
+  Future<void> _pending = Future<void>.value();
 
   void setSavePath(String filePath) {
     _savePath = filePath;
   }
 
-  Future<void> saveAsJson(dynamic data) async {
+  Future<void> saveAsJson(dynamic data) {
     if (_savePath.isEmpty) {
-      return;
+      return Future<void>.value();
     }
+    // Snapshot now, then serialize writes: concurrent unawaited saves
+    // sharing one .tmp could interleave/truncate and rename corrupt
+    // JSON over the good file (node data loss, aa 2026-12-21).
     String content = jsonEncode(data);
-    File file = File(_savePath);
+    String savePath = _savePath;
+    _pending = _pending.then((_) => _write(savePath, content));
+    return _pending;
+  }
+
+  Future<void> _write(String savePath, String content) async {
+    File file = File(savePath);
     await file.parent.create(recursive: true);
-    await file.writeAsString(content);
+    File tmp = File(
+        '$savePath.${DateTime.now().microsecondsSinceEpoch}.tmp');
+    await tmp.writeAsString(content, flush: true);
+    try {
+      // Keep last good copy for load-time recovery.
+      if (await file.exists() && await file.length() > 0) {
+        await file.copy('$savePath.bak');
+      }
+      await tmp.rename(savePath);
+    } catch (_) {
+      // Windows rename cannot replace an existing file.
+      try {
+        await file.delete();
+      } catch (_) {}
+      await tmp.rename(savePath);
+    }
   }
 }

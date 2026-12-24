@@ -6,7 +6,20 @@ abstract final class AppUtils {
   static Future<String> getPackgetVersion() async {
     try {
       PackageInfo packageInfo = await PackageInfo.fromPlatform();
-      return "${packageInfo.version}.${packageInfo.buildNumber}";
+      // karing-v2: CI builds already carry the build number as the
+      // last version component (1.2.27.<build>); don't duplicate it.
+      // Windows: productVersion has no "+<build>", so buildNumber is
+      // empty and version already is 1.2.27.<build> — appending
+      // ".<empty>" gave a trailing dot and failed startup validation.
+      String version = packageInfo.version.trim().replaceAll("+", ".");
+      while (version.endsWith(".")) {
+        version = version.substring(0, version.length - 1);
+      }
+      final buildNumber = packageInfo.buildNumber.trim();
+      if (buildNumber.isEmpty || version.endsWith(".$buildNumber")) {
+        return version;
+      }
+      return "$version.$buildNumber";
     } catch (e) {
       return getBuildinVersion();
     }
