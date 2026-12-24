@@ -68,7 +68,6 @@ import 'package:kav2/screens/perapp_android_screen.dart';
 import 'package:kav2/screens/region_settings_screen.dart';
 import 'package:kav2/screens/richtext_viewer.screen.dart';
 import 'package:kav2/screens/scheme_handler.dart';
-import 'package:kav2/screens/server_select_screen.dart';
 import 'package:kav2/screens/settings_screen.dart';
 import 'package:kav2/screens/theme_define.dart';
 import 'package:kav2/screens/themes.dart';
@@ -103,8 +102,9 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     with WidgetsBindingObserver, ProtocolListener, AfterLayoutMixin {
   String? _invalidBackgroundImageUrl;
 
-  // karing-v2：右侧栏显示开关（宽屏默认打开），关闭后顶栏按钮可重新打开。
-  bool _showRightPanel = true;
+  // karing-v2：右侧栏宽屏默认打开，功能栏图标已取消（aa
+  // 2026-12-23），靠绿色折叠开关收起/展开。
+  final bool _showRightPanel = true;
   // karing-v2：右侧栏折叠开关与宽度（aa 2026-12-19：默认缩小、
   // 拖边线调宽记住、折叠按钮收起/展开）。
   bool _rightPanelFolded = false;
@@ -673,15 +673,19 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
       } else {
         _currentServerForUrltest = result.data!;
         VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
-        _currentServer.latency = _currentServerForUrltest.history.delay > 0
-            ? _currentServerForUrltest.history.delay.toString()
-            : _currentServerForUrltest.history.error;
-
         ProxyConfig? proxy = ServerManager.getConfig().getByTag(
           _currentServerForUrltest.now,
         );
-        if (proxy != null) {
-          proxy.latency = _currentServer.latency;
+        // 只认比手动测更新的历史，旧历史不回填覆盖手动结果。
+        if (proxy == null ||
+            _currentServerForUrltest.history.time >= proxy.latencyTime) {
+          _currentServer.latency = _currentServerForUrltest.history.delay > 0
+              ? _currentServerForUrltest.history.delay.toString()
+              : _currentServerForUrltest.history.error;
+          if (proxy != null) {
+            proxy.latency = _currentServer.latency;
+            proxy.latencyTime = _currentServerForUrltest.history.time;
+          }
         }
         if (_currentServer.groupid == ServerManager.getUrltestGroupId() &&
             _currentServer.tag == kOutboundTagUrltest) {
@@ -714,7 +718,7 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
   }
 
   Future<void> _updateConnections() async {
-    String connections = await FlutterVpnService.clashiApiConnections(false);
+    String connections = await FlutterVpnService.clashiApiConnections(true);
     Connections con = Connections();
     try {
       var obj = jsonDecode(connections);
@@ -1428,15 +1432,19 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
           } else {
             _currentServerForUrltest = result.data!;
             VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
-            _currentServer.latency = _currentServerForUrltest.history.delay > 0
-                ? _currentServerForUrltest.history.delay.toString()
-                : _currentServerForUrltest.history.error;
-
             ProxyConfig? proxy = ServerManager.getConfig().getByTag(
               _currentServerForUrltest.now,
             );
-            if (proxy != null) {
-              proxy.latency = _currentServer.latency;
+            if (proxy == null ||
+                _currentServerForUrltest.history.time >= proxy.latencyTime) {
+              _currentServer.latency =
+                  _currentServerForUrltest.history.delay > 0
+                  ? _currentServerForUrltest.history.delay.toString()
+                  : _currentServerForUrltest.history.error;
+              if (proxy != null) {
+                proxy.latency = _currentServer.latency;
+                proxy.latencyTime = _currentServerForUrltest.history.time;
+              }
             }
             if (_currentServer.groupid == ServerManager.getUrltestGroupId() &&
                 _currentServer.tag == kOutboundTagUrltest) {
@@ -1572,16 +1580,6 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     bool disableShowAlertDialog = false,
     String reason = "",
   }) async {
-      if (SettingManager.getConfig().chainProxy.isNotEmpty) {
-        final tcontext = Translations.of(context);
-        await DialogUtils.showAlertDialog(
-          context,
-          tcontext.meta.urlTestCustomGroupChainProxyDeprecated,
-          showCopy: true,
-          showFAQ: true,
-          withVersion: true,
-        );
-      }
     if (_state != FlutterVpnServiceState.connected) {
       return null;
     }
@@ -1606,6 +1604,20 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
           SettingManager.getConfig().proxyMode ==
               SettingConfig.proxyModeGlobal;
     }
+    // karing-v2 (aa 2026-12-19): switch without dropping the
+    // network. Single core + fixed ports/TUN cannot pre-start a
+    // second core in parallel, so back up the running config
+    // before generating the new one; if the switch fails, restore
+    // the old config and restart the old node automatically
+    // instead of leaving the user disconnected.
+    String? backupConfig;
+    try {
+      final coreConfigPath = await PathUtils.serviceCoreConfigFilePath();
+      final coreConfigFile = File(coreConfigPath);
+      if (await coreConfigFile.exists()) {
+        backupConfig = await coreConfigFile.readAsString();
+      }
+    } catch (_) {}
     var result = await setServer();
     bool tunMode = await VPNService.getTunMode();
     if (result.item1 == null) {
@@ -1616,11 +1628,26 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
       );
 
       if (err != null) {
-        AccessibilityUtils.announce(context, err.message);
-        if (!disableShowAlertDialog) {
-          CommonDialog.handleStartError(context, err);
+        var switchErr = err;
+        if (backupConfig != null && backupConfig.isNotEmpty) {
+          try {
+            final coreConfigPath =
+                await PathUtils.serviceCoreConfigFilePath();
+            await File(coreConfigPath).writeAsString(backupConfig);
+            final rollbackErr = await VPNService.start(
+              VPNService.getTimeoutByOutboundCount(result.item2!, tunMode),
+            );
+            if (rollbackErr == null) {
+              switchErr = ReturnResultError(
+                  "${switchErr.message}\n已自动回退到上一个节点，网络未中断");
+            }
+          } catch (_) {}
         }
-        return err;
+        AccessibilityUtils.announce(context, switchErr.message);
+        if (!disableShowAlertDialog) {
+          CommonDialog.handleStartError(context, switchErr);
+        }
+        return switchErr;
       }
       AccessibilityUtils.announce(context, tcontext.meta.connected);
       if (PlatformUtils.isPC()) {
@@ -1924,66 +1951,7 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     );
   }
 
-  Future<void> onTapServerSelect() async {
-    ProxyConfig? result = await Navigator.push(
-      context,
-      MaterialPageRoute(
-        settings: ServerSelectScreen.routeSettings(),
-        builder: (context) => ServerSelectScreen(
-          singleSelect: ServerSelectScreenSingleSelectedOption(
-            selectedServer: _currentServer,
-            showAutoSelect: true,
-            showDirect: true,
-            showBlock: true,
-            showUrltestGroup: true,
-          ),
-          multiSelect: null,
-          autoUpdateLatencyHistory:
-              _currentServer.groupid == ServerManager.getUrltestGroupId(),
-        ),
-      ),
-    );
-    if (result != null) {
-      // karing-v2：换了当前节点后表格跟随新节点所在分组。
-      _tableGroupId = "";
-      if (!_currentServer.isSame(result) || ServerManager.getDirty()) {
-        _currentServer = result;
-        _currentServerForUrltest.clear();
-        VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
-        ServerManager.addRecent(result);
-        var use = ServerManager.getUse();
-        if (use.selectDefault != result.tag &&
-            result.latency.isNotEmpty &&
-            int.tryParse(result.latency) != null &&
-            result.type != kOutboundTypeUrltest) {
-          use.selectDefault = result.tag;
-        }
-        // karing-v2：状态栏换节点，未连接时也要启动代理（与双击同逻辑）。
-        // setServerAndReload 在未连接时直接 return，只改内存里的
-        // _currentServer，配置文件不重新生成、服务也不启动。
-        if (_state == FlutterVpnServiceState.connected) {
-          SettingManager.getConfig().proxy.proxySwitchOn = true;
-          SettingManager.save();
-          await setServerAndReload("ServerSelectScreen");
-        } else if (_state == FlutterVpnServiceState.disconnected ||
-            _state == FlutterVpnServiceState.invalid) {
-          await start("ServerSelectScreen");
-        } else {
-          // 连接/断开进行中：节点已换，先提示用户稍候，不静默丢单。
-          await DialogUtils.showAlertDialog(context, "正在连接/断开中，请稍候再试");
-        }
-      } else {
-        _currentServer = result;
-      }
-      VPNService.setCurrent(_currentServer);
-    }
-    ServerManager.setDirty(false);
-    ServerManager.setUpdateDirty(false);
-    setState(() {});
-  }
-
   /// karing-v2：节点表格双击行设为当前节点。
-  /// 复用 onTapServerSelect 拿到结果后的同一段逻辑，不新增选节点逻辑。
   Future<void> _onTableSelectServer(ProxyConfig server) async {
     // karing-v2：用户双击节点就是真的要连接（aa 2026-12-09：只有双击
     // 节点才连接）。测延迟中途双击，清掉 test-only 标记，测完不再
@@ -2127,16 +2095,6 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
           !Biz.isTestOnlyServiceStart &&
           (!SettingManager.getConfig().tun.enable || isGlobal);
     }
-      if (SettingManager.getConfig().chainProxy.isNotEmpty) {
-        final tcontext = Translations.of(context);
-        await DialogUtils.showAlertDialog(
-          context,
-          tcontext.meta.urlTestCustomGroupChainProxyDeprecated,
-          showCopy: true,
-          showFAQ: true,
-          withVersion: true,
-        );
-      }
     _currentServerForUrltest.clear();
     VPNService.setCurrentServerForUrltest(_currentServerForUrltest);
     await ProxyCluster.stop();
@@ -2657,9 +2615,9 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
                                     ),
                                   ),
                                   // karing-v2：右侧栏（宽屏），右上角 × 可关闭，顶栏按钮可重新打开。
-                                  if (_showRightPanel &&
-                                      windowSize.width >= 900)
-                                    _buildRightPanelArea(),
+                                  if (_showRightPanel)
+                                    _buildRightPanelArea(
+                                        windowSize.width, true),
                                 ],
                               ),
                             ),
@@ -2707,8 +2665,8 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
                               ),
                             ),
                             // karing-v2：右侧栏（宽屏），右上角 × 可关闭，顶栏按钮可重新打开。
-                            if (_showRightPanel && windowSize.width >= 900)
-                              _buildRightPanelArea(),
+                            if (_showRightPanel)
+                              _buildRightPanelArea(windowSize.width, false),
                           ],
                         ),
                       ),
@@ -2737,7 +2695,6 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     required bool hasSettingBadge,
   }) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final showRightPanelButton = MediaQuery.of(context).size.width >= 900;
     // karing-v2：左侧栏间距统一 8px（aa 2026-12-09 定 4px，
     // 2026-12-12 改：竖排图标加大、间距加宽到 8px）；
     // 置顶栏横排不动，还是原来传的 v。
@@ -2833,8 +2790,8 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
             ),
             _topIconButton(
               icon: Icons.grid_view,
-              tooltip: "九宫格视图",
-              color: _isGridView ? const Color(0xFFFB8C00) : inactiveColor,
+              tooltip: "图表视图",
+              color: const Color(0xFFFB8C00),
               onPressed: _isGridView ? null : () => _setViewMode(true),
             ),
           ],
@@ -2857,9 +2814,9 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
           // cover the proxy icon (aa 2026-12-13).
           offset: const Offset(48, 0),
           onSelected: (value) {
-            if (value == "v2") {
-              _setRuleType(true);
-            } else if (value == "ka") {
+            // karing-v2：切换分流规则弹选择面板自己选，不自动帮选好
+            // （aa 2026-12-23）。点具体方案才切换，点标题不切换。
+            if (value == "ka") {
               _setRuleType(false);
             } else if (value == "ka-global") {
               _setRuleType(false, mode: Mode.global);
@@ -2870,42 +2827,62 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
           itemBuilder: (context) {
             final ruleSets = SettingManager.getConfig().ruleSets;
             final schemes = V2rayRoutingSchemes.loadSync();
+            final isGlobal =
+                SettingManager.getConfig().proxyMode ==
+                SettingConfig.proxyModeGlobal;
             return [
+              // karing-v2：分流选中谁谁变绿色，未选正常色不灰
+              // （aa 2026-12-23）。标题行不再 enabled:false（那会
+              // 变灰），点标题不切换、只关面板。
               PopupMenuItem(
-                value: "v2",
                 child: Text(
                   "v2规则${ruleSets.enableV2rayRouting ? " ✓" : ""}",
+                  style: ruleSets.enableV2rayRouting
+                      ? const TextStyle(color: ThemeDefine.kColorGreenBright)
+                      : null,
+                ),
+              ),
+              for (final scheme in schemes.schemes)
+                PopupMenuItem(
+                  value: "scheme:${scheme.id}",
+                  child: Text(
+                    "${scheme.name}${ruleSets.enableV2rayRouting && scheme.id == schemes.currentScheme.id ? " ✓" : ""}",
+                    style:
+                        ruleSets.enableV2rayRouting &&
+                            scheme.id == schemes.currentScheme.id
+                        ? const TextStyle(
+                            color: ThemeDefine.kColorGreenBright,
+                          )
+                        : null,
+                  ),
+                ),
+              const PopupMenuDivider(),
+              PopupMenuItem(
+                child: Text(
+                  "ka规则${ruleSets.enableKaringDiversion ? " ✓" : ""}",
+                  style: ruleSets.enableKaringDiversion
+                      ? const TextStyle(color: ThemeDefine.kColorGreenBright)
+                      : null,
                 ),
               ),
               PopupMenuItem(
                 value: "ka",
                 child: Text(
-                  "ka规则${ruleSets.enableKaringDiversion ? " ✓" : ""}",
+                  "预设分组分流${ruleSets.enableKaringDiversion && !isGlobal ? " ✓" : ""}",
+                  style: ruleSets.enableKaringDiversion && !isGlobal
+                      ? const TextStyle(color: ThemeDefine.kColorGreenBright)
+                      : null,
                 ),
               ),
-              const PopupMenuDivider(),
-              if (ruleSets.enableV2rayRouting)
-                for (final scheme in schemes.schemes)
-                  PopupMenuItem(
-                    value: "scheme:${scheme.id}",
-                    child: Text(
-                      "${scheme.name}${scheme.id == schemes.currentScheme.id ? " ✓" : ""}",
-                    ),
-                  )
-              else ...[
-                PopupMenuItem(
-                  value: "ka",
-                  child: Text(
-                    "预设分组分流${SettingManager.getConfig().proxyMode != SettingConfig.proxyModeGlobal ? " ✓" : ""}",
-                  ),
+              PopupMenuItem(
+                value: "ka-global",
+                child: Text(
+                  "全局代理${ruleSets.enableKaringDiversion && isGlobal ? " ✓" : ""}",
+                  style: ruleSets.enableKaringDiversion && isGlobal
+                      ? const TextStyle(color: ThemeDefine.kColorGreenBright)
+                      : null,
                 ),
-                PopupMenuItem(
-                  value: "ka-global",
-                  child: Text(
-                    "全局代理${SettingManager.getConfig().proxyMode == SettingConfig.proxyModeGlobal ? " ✓" : ""}",
-                  ),
-                ),
-              ],
+              ),
             ];
           },
           // karing-v2：竖排时图标在上、全部字竖着排、箭头在下
@@ -3015,22 +2992,8 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
         // 滑回来，跟测延迟/规则/深色这些图标一个待遇。
         // karing-v2：右侧栏开关也加背景框（aa 2026-12-08：工具图标
         // 都加背景框），单个图标一个框。
-        if (showRightPanelButton)
-          _topIconBox(
-            children: [
-              _topIconButton(
-                icon: _showRightPanel ? Icons.info : Icons.info_outline,
-                color: const Color(0xFF039BE5),
-                tooltip: "右侧栏",
-                onPressed: () {
-                  setState(() {
-                    _showRightPanel = !_showRightPanel;
-                  });
-                },
-              ),
-            ],
-          ),
-        if (showRightPanelButton) gap(2),
+        // karing-v2：功能栏右侧栏图标取消（aa 2026-12-23），
+        // 右侧栏本身保留，靠绿色折叠开关收起/展开。
         // karing-v2：扫码添加（aa 2026-12-11：第 47 点）：设置图标前面
         // 加扫码图标，点它扫码加节点。左侧栏竖着排时在设置上面，置顶
         // 栏横着排时在设置左边；跟设置图标一样，两边共用这一份。
@@ -3385,11 +3348,7 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
             ),
           ),
           if (ui.showCurrentServer || ui.showLatency)
-            InkWell(
-              onTap: () async {
-                await onTapServerSelect();
-              },
-              child: Text.rich(
+            Text.rich(
                 TextSpan(
                   children: [
                     if (ui.showCurrentServer)
@@ -3415,7 +3374,6 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
                   fontWeight: ThemeDefine.kFontWeightBody,
                 ),
               ),
-            ),
           Row(
             children: [
               Tooltip(
@@ -3621,59 +3579,94 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
 
   /// karing-v2：右侧栏区域（aa 2026-12-19）：默认宽度缩小（240）、
   /// 拖左边线随意调宽并记住、折叠按钮收起成窄条再展开。
-  Widget _buildRightPanelArea() {
+  /// karing-v2：拉宽渐进显示（aa 2026-12-23 纠正）：右侧栏不是到某个
+  /// 宽度突然跳出来覆盖/挤压前面内容；表格全部内容（含延迟图标）
+  /// 显示全之后，窗口再拉宽多少，右侧栏就从左边一点点露出来多少，
+  /// 表格保持全宽不被挤；拉到够宽右侧栏全显，再拉宽表格跟着变宽。
+  /// 表格全宽区 = 表格 747 + 左右边距 4 = 751，左侧栏模式再加 64。
+  /// 露出顺序：拖宽柄 8 → 右侧栏内容（与表格距离恢复原来，
+  /// aa 2026-12-23 纠正：两个空格间距太宽、去掉）。
+  Widget _buildRightPanelArea(double windowWidth, bool leftToolbar) {
     final theme = Theme.of(context);
-    if (_rightPanelFolded) {
-      return Container(
-        width: 36,
-        decoration: BoxDecoration(
-          color: theme.colorScheme.surfaceContainerLow,
-          border: Border(left: BorderSide(color: theme.dividerColor)),
-        ),
-        child: Column(
-          children: [
-            IconButton(
-              icon: const Icon(Icons.chevron_left, size: 20),
-              tooltip: "展开",
-              onPressed: () {
-                setState(() {
-                  _rightPanelFolded = false;
-                });
-              },
-            ),
-          ],
-        ),
-      );
-    }
     _rightPanelWidth ??=
         SettingManager.getConfig().ui.rightPanelWidth.toDouble();
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        MouseRegion(
-          cursor: SystemMouseCursors.resizeLeftRight,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onHorizontalDragUpdate: (details) {
-              setState(() {
-                _rightPanelWidth =
-                    (_rightPanelWidth! - details.delta.dx).clamp(180, 560);
-              });
-            },
-            onHorizontalDragEnd: (_) {
-              SettingManager.getConfig().ui.rightPanelWidth =
-                  _rightPanelWidth!.round();
-              SettingManager.setDirty(true);
-              SettingManager.save();
-            },
-            child: Container(
-              width: 8,
-              color: ThemeDefine.kColorGreenBright.withValues(alpha: 0.35),
+    final double totalWidth =
+        _rightPanelFolded ? 36 : 8 + _rightPanelWidth!;
+    final double tableFullWidth = (leftToolbar ? 64 : 0) + 751;
+    final double revealWidth =
+        (windowWidth - tableFullWidth).clamp(0, totalWidth);
+    if (revealWidth <= 0) {
+      return const SizedBox.shrink();
+    }
+    final Widget panel = _rightPanelFolded
+        ? Container(
+            width: 36,
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerLow,
+              border: Border(left: BorderSide(color: theme.dividerColor)),
             ),
-          ),
+            child: Column(
+              children: [
+                IconButton(
+                  icon: const Icon(
+                    Icons.chevron_left,
+                    size: 20,
+                    color: ThemeDefine.kColorGreenBright,
+                  ),
+                  tooltip: "展开",
+                  onPressed: () {
+                    setState(() {
+                      _rightPanelFolded = false;
+                    });
+                  },
+                ),
+              ],
+            ),
+          )
+        : Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              MouseRegion(
+                cursor: SystemMouseCursors.resizeLeftRight,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onHorizontalDragUpdate: (details) {
+                    setState(() {
+                      _rightPanelWidth = (_rightPanelWidth! - details.delta.dx)
+                          .clamp(180, 560);
+                    });
+                  },
+                  onHorizontalDragEnd: (_) {
+                    SettingManager.getConfig().ui.rightPanelWidth =
+                        _rightPanelWidth!.round();
+                    SettingManager.setDirty(true);
+                    SettingManager.save();
+                  },
+                  child: Container(
+                    width: 8,
+                    color:
+                        ThemeDefine.kColorGreenBright.withValues(alpha: 0.35),
+                  ),
+                ),
+              ),
+              SizedBox(width: _rightPanelWidth, child: _buildRightPanel()),
+            ],
+          );
+    if (revealWidth >= totalWidth) {
+      return panel;
+    }
+    // karing-v2：还没拉够宽时只露出一部分（aa 2026-12-23 渐进显示），
+    // 内容保持原宽从左边露出，不挤压表格、不覆盖前面内容。
+    return SizedBox(
+      width: revealWidth,
+      child: ClipRect(
+        child: OverflowBox(
+          alignment: Alignment.centerLeft,
+          minWidth: totalWidth,
+          maxWidth: totalWidth,
+          child: panel,
         ),
-        SizedBox(width: _rightPanelWidth, child: _buildRightPanel()),
-      ],
+      ),
     );
   }
 
@@ -3699,20 +3692,15 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
                 ),
               ),
               IconButton(
-                icon: const Icon(Icons.chevron_right, size: 20),
+                icon: const Icon(
+                  Icons.chevron_right,
+                  size: 20,
+                  color: ThemeDefine.kColorGreenBright,
+                ),
                 tooltip: "折叠",
                 onPressed: () {
                   setState(() {
                     _rightPanelFolded = true;
-                  });
-                },
-              ),
-              IconButton(
-                icon: const Icon(Icons.close, size: 20),
-                tooltip: "关闭",
-                onPressed: () {
-                  setState(() {
-                    _showRightPanel = false;
                   });
                 },
               ),
@@ -3765,14 +3753,6 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
           Text(
             "延迟：${_currentServer.latency.isEmpty ? "—" : "${_currentServer.latency} ms"}",
           ),
-        const SizedBox(height: 8),
-        ServerSelectCard(
-          server: _currentServer,
-          serverUrltest: _currentServerForUrltest,
-          onTap: () async {
-            await onTapServerSelect();
-          },
-        ),
         _labeledNotifier("出口 IP", _widgetOptions.outletIpByCurrentSelectedInfo),
       ]),
       _panelSection("当前连接", [
@@ -4426,7 +4406,7 @@ class _MiniSwitch extends StatelessWidget {
               width: 26,
               height: 13,
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(7),
+                borderRadius: BorderRadius.circular(4),
                 color: value ? accent : offColor,
               ),
               child: Stack(
@@ -4440,9 +4420,9 @@ class _MiniSwitch extends StatelessWidget {
                       width: 9,
                       height: 9,
                       margin: const EdgeInsets.symmetric(horizontal: 2),
-                      decoration: const BoxDecoration(
+                      decoration: BoxDecoration(
                         color: Colors.white,
-                        shape: BoxShape.circle,
+                        borderRadius: BorderRadius.circular(2),
                       ),
                     ),
                   ),

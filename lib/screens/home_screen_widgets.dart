@@ -22,6 +22,8 @@ import 'package:kav2/app/utils/proxy_conf_utils.dart';
 import 'package:kav2/app/utils/region_flag_utils.dart';
 import 'package:kav2/app/utils/singbox_config_builder.dart';
 import 'package:kav2/app/utils/v2ray_txt_utils.dart';
+import 'package:kav2/app/utils/xray_config_builder.dart';
+import 'package:kav2/app/utils/xray_core_manager.dart';
 import 'package:kav2/i18n/strings.g.dart';
 import 'package:kav2/screens/add_profile_by_link_or_content_screen.dart';
 import 'package:kav2/screens/add_profile_by_scan_qrcode_screen.dart';
@@ -38,6 +40,7 @@ import 'package:kav2/screens/widgets/grid.dart';
 import 'package:kav2/screens/widgets/sheet.dart';
 import 'package:kav2/screens/widgets/tab.dart';
 import 'package:kav2/screens/widgets/text.dart';
+import 'package:kav2/screens/widgets/square_switch.dart';
 import 'package:path/path.dart' as path;
 import 'package:provider/provider.dart';
 import 'package:tuple/tuple.dart';
@@ -107,7 +110,7 @@ abstract class SwitchCardState<T extends SwitchCard> extends State<T> {
                   ),
                 ),
               ),
-              Switch.adaptive(
+              SquareSwitch(
                 value: enable,
                 activeThumbColor: Colors.white,
                 activeTrackColor: ThemeDefine.kColorGreenBright,
@@ -203,7 +206,7 @@ abstract class FutureSwitchCardState<T extends FutureSwitchCard>
                 future: widget.getEnable?.call(),
                 builder: (BuildContext context, AsyncSnapshot<bool> snapshot) {
                   enabled = snapshot.hasData && snapshot.data!;
-                  return Switch.adaptive(
+                  return SquareSwitch(
                     value: enabled,
                     activeThumbColor: Colors.white,
                     activeTrackColor: ThemeDefine.kColorGreenBright,
@@ -1065,6 +1068,18 @@ class TunCard extends FutureSwitchCard {
     bool value, {
     Function(bool value)? onValueChanged,
   }) async {
+    // karing-v2: same TUN semantics everywhere (aa 2026-12-16):
+    // non-global modes cannot turn TUN on, from any switch.
+    if (value &&
+        SettingManager.getConfig().proxyMode !=
+            SettingConfig.proxyModeGlobal) {
+      await DialogUtils.showAlertDialog(
+        context,
+        "非全局模式不支持开启 TUN。分流规则按所选规则走，"
+        "国内网站和软件直连；要全部走节点，先选全局模式再开 TUN。",
+      );
+      return;
+    }
     if (value) {
       if (Platform.isWindows) {
         bool admin = VPNService.isRunAsAdmin();
@@ -1114,7 +1129,10 @@ class TunCard extends FutureSwitchCard {
   State<TunCard> createState() => _TunSwitchCardState();
 
   static Future<bool> getEnabled() async {
-    return VPNService.getTunMode();
+    // karing-v2: show the user-facing TUN switch value (global mode
+    // only), not the internal capture state; Android split mode
+    // captures internally while this switch stays off.
+    return VPNService.getTunSwitchValue();
   }
 
   static bool supportedCurrentPlatfrom() {
@@ -1875,7 +1893,7 @@ class _ServerSelectCardState extends State<ServerSelectCard> {
         return;
       }
 
-      if (_testingTag == tag) {
+      if (_testingTag == "$groupid|$tag") {
         ServerConfigGroupItem? item = ServerManager.getByGroupId(groupid);
         bool isTesting = false;
         bool isWaitTesting = false;
@@ -1955,7 +1973,7 @@ class _ServerSelectCardState extends State<ServerSelectCard> {
       tag = "";
       groupid = "";
     }
-    if (_testingTag.isNotEmpty && _testingTag != tag) {
+    if (_testingTag.isNotEmpty && _testingTag != "$groupid|$tag") {
       _testingTag = "";
     }
 
@@ -2034,11 +2052,12 @@ class _ServerSelectCardState extends State<ServerSelectCard> {
                                             await Biz.startOrRestartIfDirtyVPN(
                                               context,
                                               "ServerSelectCard",
+                                              showConnecting: false,
                                             );
                                         if (!ok) {
                                           return;
                                         }
-                                        _testingTag = tag;
+                                        _testingTag = "$groupid|$tag";
                                         setState(() {});
                                         ServerManager.testOutboundLatencyForServer(
                                           tag,
@@ -2223,6 +2242,13 @@ class _GroupPillsBarState extends State<GroupPillsBar> {
     // 同样实现）。它没有改名/删除/隐藏-1（按分组的设置不适用）；
     // 创建节点/加订阅落到内置“自定义”分组。
     final isAll = groupid == ThemeDefine.kAllGroupsId;
+    // karing-v2：“所有”右键/安卓双击菜单改成与“+”菜单一致的
+    // 快捷入口（aa 2026-12-19）：创建节点/添加订阅链接/创建新分组/
+    // 创建策略组/创建负载均衡/创建分流规则/创建链式代理/测试延迟。
+    if (isAll) {
+      await _createGroup(forGroupId: groupid);
+      return;
+    }
     final createGroupId =
         isAll ? ServerManager.getCustomGroupId() : groupid;
     final group = ServerManager.getByGroupId(groupid);
@@ -2327,7 +2353,7 @@ class _GroupPillsBarState extends State<GroupPillsBar> {
     if (!wasStarted) {
       Biz.isTestOnlyServiceStart = true;
     }
-    final ok = await Biz.startOrRestartIfDirtyVPN(context, "GroupPillsBar");
+    final ok = await Biz.startOrRestartIfDirtyVPN(context, "GroupPillsBar", showConnecting: false);
     if (!ok || !mounted) {
       if (!wasStarted) {
         Biz.isTestOnlyServiceStart = false;
@@ -2578,59 +2604,107 @@ class _GroupPillsBarState extends State<GroupPillsBar> {
     }
   }
 
-  Future<void> _createGroup() async {
-    // karing-v2：第 60 点：点绿色“+”先弹两项选择，不再直接进添加订阅链接页。
-    // 1 创建新分组：原来那套（添加订阅链接页，有链接就添加，没有也照样建
-    // 本地空分组）；2 创建策略组：进策略组编辑页，建好后同步到节点面板。
-    List<Widget> widgets = [
-      ListTile(
-        title: const Text("创建新分组"),
-        onTap: () async {
-          Navigator.pop(context);
-          await Navigator.push(
-            context,
-            MaterialPageRoute(
-              settings: AddProfileByLinkOrContentScreen.routeSettings(),
-              builder: (context) => const AddProfileByLinkOrContentScreen(
-                name: null,
-                urlOrContent: "",
-              ),
-            ),
-          );
-          widget.onGroupsChanged();
-          if (mounted) {
-            setState(() {});
-          }
-        },
-      ),
-      ListTile(
-        title: const Text("创建策略组"),
-        onTap: () async {
-          Navigator.pop(context);
-          var result = await Navigator.push(
-            context,
-            MaterialPageRoute(
-              settings: PolicyGroupEditScreen.routeSettings(),
-              builder: (context) =>
-                  PolicyGroupEditScreen(group: PolicyGroup()),
-            ),
-          );
-          if (result is PolicyGroup) {
-            PolicyGroups data = await PolicyGroups.load();
-            data.groups.add(result);
-            PolicyGroups.setCache(data);
-            await PolicyGroups.save();
-            // 第 60 点：策略组同步到节点面板。
-            await PolicyGroups.syncToServerGroups();
-          }
-          widget.onGroupsChanged();
-          if (mounted) {
-            setState(() {});
-          }
-        },
-      ),
-    ];
-    showSheetWidgets(context: context, widgets: widgets);
+  Future<void> _createGroup({String? forGroupId}) async {
+    final effectiveGroupId = forGroupId ?? widget.currentGroupId;
+    // karing-v2：快捷入口改在右键/点击分组栏下方直接显示
+    // （aa 2026-12-20），不用底部大弹窗。Win/安卓同步。
+    final overlay =
+        Overlay.of(context).context.findRenderObject() as RenderBox;
+    final position = RelativeRect.fromRect(
+      Rect.fromLTWH(_groupTapPosition.dx, _groupTapPosition.dy + 30, 1, 1),
+      Offset.zero & overlay.size,
+    );
+    final result = await showMenu<int>(
+      context: context,
+      position: position,
+      items: [
+        for (final (index, title) in [
+          "创建节点",
+          "创建分组/订阅",
+          "创建策略组",
+          "创建负载均衡",
+          "创建分流规则",
+          "创建链式代理",
+          "测试延迟",
+        ].indexed)
+          PopupMenuItem(value: index, child: Text(title)),
+      ],
+    );
+    if (!mounted || result == null) {
+      return;
+    }
+    switch (result) {
+      case 0: // 创建节点
+        final groupid = effectiveGroupId == ThemeDefine.kAllGroupsId
+            ? ServerManager.getCustomGroupId()
+            : effectiveGroupId;
+        await _showCreateServerMenu(groupid);
+        break;
+      case 1: // 创建分组/订阅（aa 2026-12-20 合并入口）
+        await _addSubscribeLink();
+        break;
+      case 2: // 创建策略组
+        var result = await Navigator.push(
+          context,
+          MaterialPageRoute(
+            settings: PolicyGroupEditScreen.routeSettings(),
+            builder: (context) =>
+                PolicyGroupEditScreen(group: PolicyGroup()),
+          ),
+        );
+        if (result is PolicyGroup) {
+          PolicyGroups data = await PolicyGroups.load();
+          data.groups.add(result);
+          PolicyGroups.setCache(data);
+          await PolicyGroups.save();
+          // 第 60 点：策略组同步到节点面板。
+          await PolicyGroups.syncToServerGroups();
+        }
+        widget.onGroupsChanged();
+        if (mounted) {
+          setState(() {});
+        }
+        break;
+      case 3: // 创建负载均衡
+        var result = await Navigator.push(
+          context,
+          MaterialPageRoute(
+            settings: PolicyGroupEditScreen.routeSettings(),
+            builder: (context) =>
+                PolicyGroupEditScreen(group: PolicyGroup(), loadBalance: true),
+          ),
+        );
+        if (result is PolicyGroup) {
+          PolicyGroups data = await PolicyGroups.load();
+          data.groups.add(result);
+          PolicyGroups.setCache(data);
+          await PolicyGroups.save();
+          // 第 60 点：策略组同步到节点面板。
+          await PolicyGroups.syncToServerGroups();
+        }
+        widget.onGroupsChanged();
+        if (mounted) {
+          setState(() {});
+        }
+        break;
+      case 4: // 创建分流规则
+        await GroupHelper.showDeversion(context);
+        widget.onGroupsChanged();
+        if (mounted) {
+          setState(() {});
+        }
+        break;
+      case 5: // 创建链式代理
+        await GroupHelper.showChainProxySettings(context);
+        widget.onGroupsChanged();
+        if (mounted) {
+          setState(() {});
+        }
+        break;
+      case 6: // 测试延迟
+        await _testGroupLatency(effectiveGroupId);
+        break;
+    }
   }
 
   /// karing-v2：编辑分组（aa 2026-12-08：分组右键菜单“改名”改为
@@ -2796,6 +2870,9 @@ class _GroupPillsBarState extends State<GroupPillsBar> {
         Tooltip(
           message: "新建分组",
           child: InkWell(
+            onTapDown: (details) {
+              _groupTapPosition = details.globalPosition;
+            },
             onTap: _createGroup,
             borderRadius: BorderRadius.circular(4),
             child: Container(
@@ -3233,7 +3310,7 @@ class ServerTableCardState extends State<ServerTableCard> {
       }
       await Future.delayed(const Duration(milliseconds: 200));
     }
-    final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard");
+    final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard", showConnecting: false);
     if (ok) {
       await ServerManager.autoPickUrlTest();
     }
@@ -3252,7 +3329,7 @@ class ServerTableCardState extends State<ServerTableCard> {
   void _clearLatency(Iterable<ProxyConfig> servers) {
     for (final server in servers) {
       server.latency = "";
-      _testingTags.add(server.tag);
+      _testingTags.add("${server.groupid}|${server.tag}");
     }
     if (mounted) {
       setState(() {});
@@ -3322,13 +3399,16 @@ class ServerTableCardState extends State<ServerTableCard> {
         return;
       }
       setState(() {
-        if (finish && tag.isNotEmpty) {
-          _testingTags.remove(tag);
+        // karing-v2：谁先测完谁先显示数值停转圈（aa 2026-12-23），
+        // 不等全部测完。单节点完成回调 tag 非空，立即移除该节点。
+        if (tag.isNotEmpty) {
+          _testingTags.remove("$groupid|$tag");
+          if (_testingTag == "$groupid|$tag") {
+            _testingTag = "";
+          }
         }
         if (finish && groupid.isEmpty && tag.isEmpty) {
           _testingTags.clear();
-        }
-        if (finish && _testingTag == tag) {
           _testingTag = "";
         }
       });
@@ -3511,6 +3591,25 @@ class ServerTableCardState extends State<ServerTableCard> {
   }
 
   Future<void> _testOne(ProxyConfig server) async {
+    // karing-v2: Xray 节点单测走临时 xray 实例本地入口计时，
+    // 不启动主服务、不碰系统代理（aa 2026-12-17 第一期）。
+    if (XrayCoreManager.useXray(server)) {
+      _clearLatency([server]);
+      setState(() {
+        _testingTag = "${server.groupid}|${server.tag}";
+      });
+      final ms = await XrayCoreManager.testLatency(
+        server,
+        SettingManager.getConfig().urlTest,
+      );
+      if (!mounted) return;
+      server.latency = ms.toString();
+      ServerManager.setDirty(true);
+      _testingTags.remove("${server.groupid}|${server.tag}");
+      _testingTag = "";
+      setState(() {});
+      return;
+    }
     // karing-v2：测延迟不应变成已连接（aa 2026-12-09：只有双击节点
     // 才连接）。测试前服务没跑时，服务是只为这次测试启动的：启动前
     // 先记 test-only（首页据此不显示已连接、不转图标），启动后不碰
@@ -3519,7 +3618,7 @@ class ServerTableCardState extends State<ServerTableCard> {
     if (!wasStarted) {
       Biz.isTestOnlyServiceStart = true;
     }
-    final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard");
+    final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard", showConnecting: false);
     if (ok) {
       await ServerManager.autoPickUrlTest();
     }
@@ -3538,7 +3637,7 @@ class ServerTableCardState extends State<ServerTableCard> {
       return;
     }
     setState(() {
-      _testingTag = server.tag;
+      _testingTag = "${server.groupid}|${server.tag}";
     });
     final err = await ServerManager.testOutboundLatencyForServer(
       server.tag,
@@ -3573,7 +3672,7 @@ class ServerTableCardState extends State<ServerTableCard> {
     if (!wasStarted) {
       Biz.isTestOnlyServiceStart = true;
     }
-    final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard");
+    final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard", showConnecting: false);
     if (ok) {
       await ServerManager.autoPickUrlTest();
     }
@@ -3636,7 +3735,7 @@ class ServerTableCardState extends State<ServerTableCard> {
     if (!wasStarted) {
       Biz.isTestOnlyServiceStart = true;
     }
-    final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard");
+    final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard", showConnecting: false);
     if (ok) {
       await ServerManager.autoPickUrlTest();
     }
@@ -4757,17 +4856,9 @@ class ServerTableCardState extends State<ServerTableCard> {
     }
   }
 
-  /// 右键点某一行，弹出上下文菜单：复制节点 / 测延迟 / 删除节点。
-  /// karing-v2：框选/多选后右键点的是已选中的行，弹批量菜单：复制
-  /// 选中节点链接（就是分享链接）/ 删除选中节点 / 移动到分组；
-  /// 右键点的是没选中的行，还是单节点菜单。
+  /// 右键点某一行，统一弹出单节点菜单：启动/编辑/复制/克隆/
+  /// 测延迟/重启服务/删除节点（aa 2026-12-20 取消批量三项弹窗）。
   Future<void> _showRowMenu(ProxyConfig server, {bool forceSingle = false}) async {
-    if (!forceSingle &&
-        _multiSelectedTags.isNotEmpty &&
-        _multiSelectedTags.contains(server.tag)) {
-      await _showBatchMenu();
-      return;
-    }
     final overlay =
         Overlay.of(context).context.findRenderObject() as RenderBox;
     // karing-v2: Android double-tap menu centered (aa 2026-12-13).
@@ -4790,17 +4881,27 @@ class ServerTableCardState extends State<ServerTableCard> {
             ),
             Offset.zero & overlay.size,
           );
+    // karing-v2：全选/多选时右键菜单作用于全部选中节点，其他情况
+    // 只作用于单个（aa 2026-12-22）。右键的节点不在多选里时按单节点。
+    final selected = _multiSelectedTags.contains(server.tag) &&
+            _multiSelectedTags.length > 1
+        ? _orderedServers
+            .where((e) => _multiSelectedTags.contains(e.tag))
+            .toList()
+        : [server];
+    final batch = selected.length > 1;
+    final suffix = batch ? " (${selected.length}个)" : "";
     final result = await showMenu<String>(
       context: context,
       position: position,
-      items: const [
-        PopupMenuItem(value: "start", child: Text("启动节点")),
-        PopupMenuItem(value: "edit", child: Text("编辑节点")),
-        PopupMenuItem(value: "copy", child: Text("复制节点")),
-        PopupMenuItem(value: "clone", child: Text("克隆节点")),
-        PopupMenuItem(value: "latency", child: Text("测延迟")),
-        PopupMenuItem(value: "restart", child: Text("重启服务")),
-        PopupMenuItem(value: "delete", child: Text("删除节点")),
+      items: [
+        const PopupMenuItem(value: "start", child: Text("启动节点")),
+        PopupMenuItem(value: "edit", child: Text("编辑节点$suffix")),
+        PopupMenuItem(value: "copy", child: Text("复制节点$suffix")),
+        PopupMenuItem(value: "clone", child: Text("克隆节点$suffix")),
+        PopupMenuItem(value: "latency", child: Text("测延迟$suffix")),
+        const PopupMenuItem(value: "restart", child: Text("重启服务")),
+        PopupMenuItem(value: "delete", child: Text("删除节点$suffix")),
       ],
     );
     if (!mounted || result == null) {
@@ -4808,213 +4909,55 @@ class ServerTableCardState extends State<ServerTableCard> {
     }
     switch (result) {
       case "start":
-        // karing-v2：启动节点（aa 2026-12-07：右键菜单加启动节点），
-        // 和双击节点一样：设为当前节点并开代理。
+        // 启动只能启动一个：启动右键点的这个节点。
         widget.onSelectServer(server);
         break;
       case "edit":
-        await _editServer(server);
+        for (final item in selected) {
+          if (!mounted) {
+            break;
+          }
+          await _editServer(item);
+        }
         break;
       case "copy":
-        await _copyServer(server);
+        if (batch) {
+          await _copySelected();
+        } else {
+          await _copyServer(server);
+        }
         break;
       case "clone":
-        await _cloneServer(server);
+        for (final item in selected) {
+          await _cloneServer(item, silent: batch);
+        }
+        if (batch && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text("已克隆 ${selected.length} 个节点"),
+              duration: const Duration(seconds: 2),
+            ),
+          );
+        }
         break;
       case "latency":
-        await _testOne(server);
+        if (batch) {
+          await _testSelected(selected);
+        } else {
+          await _testOne(server);
+        }
         break;
       case "restart":
         await _restartService();
         break;
       case "delete":
-        await _deleteServer(server);
-        break;
-    }
-  }
-
-  /// karing-v2：批量右键菜单（框选/Ctrl+A 多选后右键已选中的行）：
-  /// 复制选中节点链接、删除选中节点、移动到分组。
-  Future<void> _showBatchMenu() async {
-    final overlay =
-        Overlay.of(context).context.findRenderObject() as RenderBox;
-    final position = RelativeRect.fromRect(
-      Rect.fromLTWH(
-        _secondaryTapPosition.dx,
-        _secondaryTapPosition.dy,
-        1,
-        1,
-      ),
-      Offset.zero & overlay.size,
-    );
-    final count = _multiSelectedTags.length;
-    final result = await showMenu<String>(
-      context: context,
-      position: position,
-      items: [
-        PopupMenuItem(
-          value: "copy",
-          child: Text("复制选中节点链接（$count 个）"),
-        ),
-        PopupMenuItem(
-          value: "delete",
-          child: Text("删除选中节点（$count 个）"),
-        ),
-        PopupMenuItem(
-          value: "move",
-          child: Text("移动到分组…（$count 个）"),
-        ),
-      ],
-    );
-    if (!mounted || result == null) {
-      return;
-    }
-    switch (result) {
-      case "copy":
-        await _copySelected();
-        break;
-      case "delete":
-        await _deleteSelected();
-        break;
-      case "move":
-        await _moveSelectedToGroup();
-        break;
-    }
-  }
-
-  /// karing-v2：批量删除选中的节点（框选/Ctrl+A 多选后右键菜单）。
-  Future<void> _deleteSelected() async {
-    final selected = _orderedServers
-        .where((e) => _multiSelectedTags.contains(e.tag))
-        .toList();
-    if (selected.isEmpty) {
-      return;
-    }
-    final ok = await DialogUtils.showConfirmDialog(
-      context,
-      "确定删除选中的 ${selected.length} 个节点吗？",
-    );
-    if (ok != true || !mounted) {
-      return;
-    }
-    final use = ServerManager.getUse();
-    for (final server in selected) {
-      final group = ServerManager.getByGroupId(server.groupid);
-      group?.servers.removeWhere((e) => e.tag == server.tag);
-      use.fav.removeWhere(
-        (e) => e.tag == server.tag && e.groupid == server.groupid,
-      );
-      use.recent.removeWhere(
-        (e) => e.tag == server.tag && e.groupid == server.groupid,
-      );
-    }
-    ServerManager.setDirty(true);
-    await ServerManager.saveServerConfig();
-    await ServerManager.saveUse();
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _multiSelectedTags.clear();
-      _orderedServers = List.of(widget.servers);
-    });
-  }
-
-  /// karing-v2：批量移动选中的节点到另一个分组（框选/Ctrl+A 多选后
-  /// 右键菜单）。订阅分组（远程）不参与，下次订阅更新会把移进去的
-  /// 节点冲掉；移进自己所在分组的节点直接跳过。
-  Future<void> _moveSelectedToGroup() async {
-    final selected = _orderedServers
-        .where((e) => _multiSelectedTags.contains(e.tag))
-        .toList();
-    if (selected.isEmpty) {
-      return;
-    }
-    final targets = widget.groups.where((g) => !g.isRemote()).toList();
-    if (targets.isEmpty) {
-      if (!mounted) {
-        return;
-      }
-      await DialogUtils.showAlertDialog(context, "没有可移动到的分组");
-      return;
-    }
-    final picked = await DialogUtils.showStringPickerDialog(
-      context,
-      "移动到分组",
-      targets.map((g) {
-        final remark = g.remark.trim();
-        return remark.isEmpty ? g.groupid : remark;
-      }).toList(),
-      null,
-    );
-    final pickedName = picked?.data;
-    if (pickedName == null || !mounted) {
-      return;
-    }
-    ServerConfigGroupItem? target;
-    for (final g in targets) {
-      final remark = g.remark.trim();
-      if ((remark.isEmpty ? g.groupid : remark) == pickedName) {
-        target = g;
-        break;
-      }
-    }
-    if (target == null) {
-      return;
-    }
-    final use = ServerManager.getUse();
-    var moved = 0;
-    for (final server in selected) {
-      if (server.groupid == target.groupid) {
-        continue;
-      }
-      final oldGroupId = server.groupid;
-      final source = ServerManager.getByGroupId(oldGroupId);
-      source?.servers.removeWhere((e) => e.tag == server.tag);
-      server.groupid = target.groupid;
-      server.index = target.servers.length;
-      target.servers.add(server);
-      for (final fav in use.fav) {
-        if (fav.tag == server.tag && fav.groupid == oldGroupId) {
-          fav.groupid = target.groupid;
+        if (batch) {
+          await _deleteSelected(selected);
+        } else {
+          await _deleteServer(server);
         }
-      }
-      for (final recent in use.recent) {
-        if (recent.tag == server.tag && recent.groupid == oldGroupId) {
-          recent.groupid = target.groupid;
-        }
-      }
-      moved++;
+        break;
     }
-    if (moved == 0) {
-      if (!mounted) {
-        return;
-      }
-      await DialogUtils.showAlertDialog(
-        context,
-        "选中的节点已经在「$pickedName」分组里",
-      );
-      return;
-    }
-    ServerManager.setDirty(true);
-    await ServerManager.saveServerConfig();
-    await ServerManager.saveUse();
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _multiSelectedTags.clear();
-      _orderedServers = List.of(widget.servers);
-    });
-    if (!mounted) {
-      return;
-    }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text("已移动 $moved 个节点到「$pickedName」"),
-        duration: const Duration(seconds: 2),
-      ),
-    );
   }
 
   /// 重启服务（v2rayN 同款）：不换节点、不动系统代理开关本身的状态，
@@ -5088,7 +5031,7 @@ class ServerTableCardState extends State<ServerTableCard> {
   /// 会改到原节点），所以这里用 JSON 来回一趟把 raw 深拷一份；
   /// 名字取“原名 副本”，重名就往后加数字；延迟/出口信息清掉
   /// （新节点还没测过）；加到同分组末尾、保存、刷新表格。
-  Future<void> _cloneServer(ProxyConfig server) async {
+  Future<void> _cloneServer(ProxyConfig server, {bool silent = false}) async {
     final group = ServerManager.getByGroupId(server.groupid);
     if (group == null) {
       if (!mounted) {
@@ -5127,12 +5070,117 @@ class ServerTableCardState extends State<ServerTableCard> {
     setState(() {
       _orderedServers = List.of(widget.servers);
     });
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text("已克隆节点「$newTag」，已添加到列表末尾"),
-        duration: const Duration(seconds: 2),
-      ),
+    if (!silent) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("已克隆节点「$newTag」，已添加到列表末尾"),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  /// karing-v2：批量测延迟（aa 2026-12-22 多选右键）：选中节点
+  /// 逐个排队测，Xray 节点走单测路。
+  Future<void> _testSelected(List<ProxyConfig> selected) async {
+    final xrayServers =
+        selected.where((e) => XrayCoreManager.useXray(e)).toList();
+    final normalServers =
+        selected.where((e) => !XrayCoreManager.useXray(e)).toList();
+    for (final item in xrayServers) {
+      if (!mounted) {
+        return;
+      }
+      await _testOne(item);
+    }
+    if (normalServers.isEmpty) {
+      return;
+    }
+    final wasStarted = await VPNService.getStarted();
+    if (!wasStarted) {
+      Biz.isTestOnlyServiceStart = true;
+    }
+    final ok = await Biz.startOrRestartIfDirtyVPN(context, "ServerTableCard", showConnecting: false);
+    if (ok) {
+      await ServerManager.autoPickUrlTest();
+    }
+    if (!ok || !mounted) {
+      if (!wasStarted) {
+        Biz.isTestOnlyServiceStart = false;
+      }
+      return;
+    }
+    if (!wasStarted) {
+      await VPNService.setSystemProxy(false);
+    }
+    _clearLatency(normalServers);
+    if (!await _ensureServiceForTest()) {
+      _stopTestOnlyService();
+      return;
+    }
+    var queuedAny = false;
+    ReturnResultError? firstError;
+    for (final item in normalServers) {
+      final err = await ServerManager.testOutboundLatencyForServer(
+        item.tag,
+        item.groupid,
+      );
+      if (err == null) {
+        queuedAny = true;
+      } else {
+        firstError ??= err;
+        _testingTags.remove("${item.groupid}|${item.tag}");
+      }
+    }
+    if (!mounted) {
+      return;
+    }
+    setState(() {});
+    if (!queuedAny) {
+      _stopTestOnlyService();
+      if (firstError != null) {
+        DialogUtils.showAlertDialog(
+          context,
+          firstError.message,
+          showCopy: true,
+          showFAQ: true,
+          withVersion: true,
+        );
+      }
+    }
+  }
+
+  /// karing-v2：批量删除选中节点（aa 2026-12-22 多选右键）：
+  /// 一次确认删全部，清收藏/最近，清多选。
+  Future<void> _deleteSelected(List<ProxyConfig> selected) async {
+    final ok = await DialogUtils.showConfirmDialog(
+      context,
+      "确定删除选中的 ${selected.length} 个节点吗？",
     );
+    if (ok != true || !mounted) {
+      return;
+    }
+    final use = ServerManager.getUse();
+    for (final item in selected) {
+      final group = ServerManager.getByGroupId(item.groupid);
+      group?.servers.removeWhere((e) => e.tag == item.tag);
+      use.fav.removeWhere(
+        (e) => e.tag == item.tag && e.groupid == item.groupid,
+      );
+      use.recent.removeWhere(
+        (e) => e.tag == item.tag && e.groupid == item.groupid,
+      );
+    }
+    _multiSelectedTags.clear();
+    ServerManager.setDirty(true);
+    await ServerManager.saveServerConfig();
+    await ServerManager.saveUse();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _orderedServers = List.of(widget.servers);
+    });
   }
 
   /// 删除节点：从所在分组删掉，保存配置，刷新表格。
@@ -5518,6 +5566,16 @@ class ServerTableCardState extends State<ServerTableCard> {
       tlsMode = "tls";
     }
     bool tlsInsecure = tls["insecure"] == true;
+    // karing-v2: Xray 内核切换第一期（Windows，aa 2026-12-17）。
+    // Core 类型下拉对照 v2rayN；Xray 不支持的协议锁定 sing_box。
+    // karing-v2: Xray core is Windows-only for now; on Android lock
+    // to sing_box with a visible note instead of silently running
+    // sing-box while the dropdown says Xray.
+    final xraySupported =
+        XrayConfigBuilder.supportsType(type) && Platform.isWindows;
+    String coreType = xraySupported
+        ? XrayConfigBuilder.coreTypeOf(raw)
+        : XrayConfigBuilder.kCoreSingBox;
     String? error;
 
     // karing-v2：编辑窗按 v2rayN 的样子居中显示（aa 2026-12-08：原
@@ -5551,7 +5609,7 @@ class ServerTableCardState extends State<ServerTableCard> {
                     Theme.of(dialogContext).colorScheme.surface,
                 elevation: 8,
                 shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(4),
                 ),
                 clipBehavior: Clip.antiAlias,
                 child: ConstrainedBox(
@@ -5725,7 +5783,7 @@ class ServerTableCardState extends State<ServerTableCard> {
                           label,
                           Align(
                             alignment: Alignment.centerLeft,
-                            child: Switch(
+                            child: SquareSwitch(
                               value: value,
                               onChanged: onChanged,
                             ),
@@ -5761,6 +5819,30 @@ class ServerTableCardState extends State<ServerTableCard> {
                     field("别名(remarks)", remarkCtl),
                     field("地址(address)", addressCtl),
                     numberField("端口(port)", portCtl),
+                    dropdown(
+                      "Core类型",
+                      coreType,
+                      xraySupported
+                          ? const [
+                              XrayConfigBuilder.kCoreSingBox,
+                              XrayConfigBuilder.kCoreXray,
+                            ]
+                          : const [XrayConfigBuilder.kCoreSingBox],
+                      (v) => setDialogState(() => coreType = v),
+                      labels: const {
+                        XrayConfigBuilder.kCoreSingBox: "sing_box",
+                        XrayConfigBuilder.kCoreXray: "Xray",
+                      },
+                    ),
+                    if (!Platform.isWindows &&
+                        XrayConfigBuilder.supportsType(type))
+                      const Padding(
+                        padding: EdgeInsets.only(bottom: 12),
+                        child: Text(
+                          "Xray 内核第一期只支持 Windows，安卓已锁定 sing_box",
+                          style: TextStyle(color: Colors.orange),
+                        ),
+                      ),
                     // karing-v2：VMess 的用户 ID 带“生成”按钮、字段顺序
                     // 按 v2rayN 来（aa 2026-12-08：一比一复制 v2 的
                     // VMess 面板），所以 VMess 不走这里的通用用户 ID 框，
@@ -6504,6 +6586,11 @@ class ServerTableCardState extends State<ServerTableCard> {
     raw["tag"] = remark;
     raw["server"] = address;
     raw["server_port"] = port;
+    if (coreType == XrayConfigBuilder.kCoreXray && xraySupported) {
+      raw["core_type"] = XrayConfigBuilder.kCoreXray;
+    } else {
+      raw.remove("core_type");
+    }
     if (showUserPass) {
       raw["username"] = username;
       raw["password"] = password;
@@ -7423,7 +7510,7 @@ class ServerTableCardState extends State<ServerTableCard> {
       context,
     );
     final isTesting =
-        _testingTag == server.tag || _testingTags.contains(server.tag);
+        _testingTag == "${server.groupid}|${server.tag}" || _testingTags.contains("${server.groupid}|${server.tag}");
     // karing-v2：延迟数字放在 32px 定宽格里左对齐（aa 2026-12-08：
     // 数字左边缘与表头测延迟图标图形同一起点；⚡ 移到格子后面、与
     // 标题排序图标同 x，刚好留出 4 位数的位置；之前 ⚡ 紧贴数字、
@@ -7467,13 +7554,7 @@ class ServerTableCardState extends State<ServerTableCard> {
             padding: EdgeInsets.zero,
             tooltip: "测延迟",
             iconSize: 16,
-            icon: isTesting
-                ? const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.bolt, color: Colors.amber),
+            icon: const Icon(Icons.bolt, color: Colors.amber),
             onPressed: isTesting ? null : () => _testOne(server),
           ),
         ),
@@ -8159,7 +8240,7 @@ class ServerTableCardState extends State<ServerTableCard> {
     final (latencyText, latencyColor) =
         ServerTableCard.latencyStyleOf(server.latency, context);
     final isTesting =
-        _testingTag == server.tag || _testingTags.contains(server.tag);
+        _testingTag == "${server.groupid}|${server.tag}" || _testingTags.contains("${server.groupid}|${server.tag}");
     final Color textColor = selected
         ? ThemeDefine.selectedTextColor(context)
         : ThemeDefine.bodyTextColor(context);
@@ -8333,13 +8414,7 @@ class ServerTableCardState extends State<ServerTableCard> {
                       padding: EdgeInsets.zero,
                       tooltip: "测延迟",
                       iconSize: 16,
-                      icon: isTesting
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.bolt, color: Colors.amber),
+                      icon: const Icon(Icons.bolt, color: Colors.amber),
                       onPressed: isTesting ? null : () => _testOne(server),
                     ),
                   ),
