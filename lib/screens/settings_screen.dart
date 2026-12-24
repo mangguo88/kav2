@@ -13,7 +13,6 @@ import 'package:kav2/app/modules/biz.dart';
 import 'package:kav2/app/modules/board_provider_manager.dart';
 import 'package:kav2/app/modules/board_provider_notice_manager.dart';
 import 'package:kav2/app/modules/notice_manager.dart';
-import 'package:kav2/app/modules/remote_config.dart';
 import 'package:kav2/app/modules/server_manager.dart';
 import 'package:kav2/app/modules/setting_manager.dart';
 import 'package:kav2/app/runtime/return_result.dart';
@@ -24,7 +23,6 @@ import 'package:kav2/app/utils/path_utils.dart';
 import 'package:kav2/app/utils/platform_utils.dart';
 import 'package:kav2/app/utils/singbox_outbound.dart';
 import 'package:kav2/app/utils/system_scheme_utils.dart';
-import 'package:kav2/app/utils/url_launcher_utils.dart';
 import 'package:kav2/i18n/strings.g.dart';
 import 'package:kav2/screens/about_screen.dart';
 import 'package:kav2/screens/dialog_utils.dart';
@@ -50,7 +48,6 @@ import 'package:kav2/screens/widgets/text_field.dart';
 import 'package:path/path.dart' as path;
 import 'package:provider/provider.dart';
 import 'package:tuple/tuple.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:vpn_service/vpn_service.dart';
 
 class SettingsScreen extends LasyRenderingStatefulWidget {
@@ -468,27 +465,6 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
     groupOptions.add(
       GroupItem(
         options: [
-          // karing-v2：工具栏位置（aa 2026-12-09：置顶栏显示/左侧栏
-          // 显示两种模式，改完立即生效，不用重启；默认左侧栏。
-          // aa 2026-12-09 07:30：放设置里第一位。）
-          GroupItemOptions(
-            stringPickerOptions: GroupItemStringPickerOptions(
-              name: "工具栏位置",
-              selected: settingConfig.ui.toolbarPosition,
-              tupleStrings: [
-                Tuple2("top", "置顶栏"),
-                Tuple2("left", "左侧栏"),
-              ],
-              onPicker: (String? selected) async {
-                if (selected == null) {
-                  return;
-                }
-                settingConfig.ui.toolbarPosition = selected;
-                SettingManager.setDirty(true);
-                setState(() {});
-              },
-            ),
-          ),
           GroupItemOptions(
             pushOptions: GroupItemPushOptions(
               name: tcontext.meta.language,
@@ -652,30 +628,6 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
                       withVersion: true,
                     );
                   }
-                  setState(() {});
-                },
-              ),
-            ),
-            GroupItemOptions(
-              switchOptions: GroupItemSwitchOptions(
-                name: tcontext.SettingsScreen.wakeLock,
-                switchValue: settingConfig.ui.wakeLock,
-                onSwitch: (bool value) async {
-                  settingConfig.ui.wakeLock = value;
-                  SettingManager.setDirty(true);
-                  setState(() {});
-                },
-              ),
-            ),
-            GroupItemOptions(
-              switchOptions: GroupItemSwitchOptions(
-                name: tcontext.SettingsScreen.autoConnectAtBoot,
-                switchValue: settingConfig.autoConnectAtBoot,
-                tips:
-                    "${tcontext.SettingsScreen.reconnectTakesEffect};${tcontext.SettingsScreen.autoConnectAtBootTips}",
-                onSwitch: (bool value) async {
-                  settingConfig.autoConnectAtBoot = value;
-                  SettingManager.setDirty(true);
                   setState(() {});
                 },
               ),
@@ -874,6 +826,20 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
               },
             ),
           ),
+          // karing-v2：证书校验开关（aa 2026-12-20），默认关=验证书，
+          // 自签订阅打不开时打开放行。
+          GroupItemOptions(
+            switchOptions: GroupItemSwitchOptions(
+              name: "允许不安全证书（自签订阅）",
+              tips: "默认关闭验证书；订阅是自签证书打不开时再打开",
+              switchValue: settingConfig.allowInsecureCertificate,
+              onSwitch: (bool value) async {
+                settingConfig.allowInsecureCertificate = value;
+                SettingManager.setDirty(true);
+                setState(() {});
+              },
+            ),
+          ),
         ],
       ),
     );
@@ -1046,7 +1012,9 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
             ),
             GroupItemOptions(
               pushOptions: GroupItemPushOptions(
-                name: "Mux",
+                name: "多路复用 Mux",
+                tips: "多连接合并一条通道，减少建连；服务器不支持开了会变慢，平时关着。",
+                tipsAtEnd: true,
                 onPush: () async {
                   await onTapMux();
                 },
@@ -1059,6 +1027,8 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
               // meta.diversion（那还是“分流”，首页卡片与备份恢复开关
               // 还用它），只改这个入口与它打开的页面标题。
               name: "分流规则配置",
+              tips: "ka规则/v2规则二选一：国内直连、国外走节点。点进去选规则方案、改规则。",
+              tipsAtEnd: true,
               onPush: () async {
                 await onTapDiversion();
               },
@@ -1068,6 +1038,8 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
             pushOptions: GroupItemPushOptions(
               // karing-v2：第 56 点：链式代理单独成项，不放分流页里。
               name: "链式代理配置",
+              tips: "前置代理 → 当前节点 → 落地代理的链式走法。点进去设置链。",
+              tipsAtEnd: true,
               onPush: () async {
                 await onTapChainProxySettings();
               },
@@ -1079,6 +1051,7 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
               // 代理配置页里移出来，放在链式代理配置下面单独成项。
               name: "策略组配置",
               tips: "一组节点 + 一个挑选策略（最低延迟/故障转移/最稳定），流量走到这个组时按策略自动挑节点用。点进去新建或编辑策略组，建好后在节点选择页里能当当前出站。",
+              tipsAtEnd: true,
               onPush: () async {
                 await onTapPolicyGroup();
               },
@@ -1086,7 +1059,21 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
           ),
           GroupItemOptions(
             pushOptions: GroupItemPushOptions(
+              // karing-v2：负载均衡单独设置项（aa 2026-12-19），在策略
+              // 组配置下面。走 Xray balancer 多节点分担流量。
+              name: "负载均衡配置",
+              tips: "多个节点一起分担流量（Xray balancer 按延迟/负载分发），和故障转移不同：不是挂了才切，是同时用。自由勾选单个节点或整个分组一键生成，建好后能当当前节点启动。需要 Xray 内核（Windows）。",
+              tipsAtEnd: true,
+              onPush: () async {
+                await onTapLoadBalance();
+              },
+            ),
+          ),
+          GroupItemOptions(
+            pushOptions: GroupItemPushOptions(
               name: tcontext.SettingsScreen.autoSelect,
+              tips: "自动选择测延迟的设置：测速地址、间隔、并发等。",
+              tipsAtEnd: true,
               onPush: () async {
                 await onTapAutoSelect();
               },
@@ -1096,6 +1083,8 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
             GroupItemOptions(
               pushOptions: GroupItemPushOptions(
                 name: tcontext.meta.port,
+                tips: "本地 SOCKS/HTTP 等端口设置。默认 SOCKS 10818、HTTP 10819。",
+                tipsAtEnd: true,
                 onPush: () async {
                   await onTapPort();
                 },
@@ -1193,16 +1182,8 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
               },
             ),
           ),
-          // karing-v2：上游更新检查已断开，不再弹新版本红点；
-          // 更新入口常显，点开跳自己的 kav2 Releases（aa 2026-12-19）。
-          GroupItemOptions(
-            pushOptions: GroupItemPushOptions(
-              name: "更新版本",
-              onPush: () async {
-                await onTapNewVersion();
-              },
-            ),
-          ),
+          // karing-v2：「更新版本」栏取消（aa 2026-12-23），有新版时
+          // 关于页版本号前面显示“更新”提示，版本行点开查看更新。
         ],
       ),
     );
@@ -1275,21 +1256,7 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
     groupOptions.add(
       GroupItem(
         options: [
-          // karing-v2：项目地址（aa 2026-12-09：关注我们/联系我们
-          // 取消，改成项目地址，点一下直接用系统浏览器打开项目
-          // 仓库 https://github.com/mangguo88/ka-v2）。
-          GroupItemOptions(
-            pushOptions: GroupItemPushOptions(
-              name: "项目地址",
-              onPush: () async {
-                await UrlLauncherUtils.loadUrl(
-                  "https://github.com/mangguo88/ka-v2",
-                  mode: LaunchMode.externalApplication,
-                );
-              },
-            ),
-          ),
-
+          // karing-v2：项目地址已移入关于页（aa 2026-12-23）。
           GroupItemOptions(
             pushOptions: GroupItemPushOptions(
               name: tcontext.meta.about,
@@ -1423,15 +1390,6 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
       ),
     );
     setState(() {});
-  }
-
-  Future<void> onTapNewVersion() async {
-    // karing-v2：更新只跳自己的仓库 Releases，不装上游安装包
-    // （aa 2026-12-19 按 A 改：断开上游更新检查和自动下载）。
-    await UrlLauncherUtils.loadUrl(
-      RemoteConfig.kDefaultDownload,
-      mode: LaunchMode.externalApplication,
-    );
   }
 
   Future<void> onTapAddProfile() async {
@@ -2577,7 +2535,7 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
       MaterialPageRoute(
         settings: GroupScreen.routeSettings("Mux"),
         builder: (context) => GroupScreen(
-          title: "Mux",
+          title: "多路复用 Mux",
           getOptions: getOptions,
           tipsIfNoOnDone: null,
         ),
@@ -2605,7 +2563,19 @@ class _SettingScreenState extends LasyRenderingState<SettingsScreen> {
       context,
       MaterialPageRoute(
         settings: PolicyGroupScreen.routeSettings(),
-        builder: (context) => const PolicyGroupScreen(),
+        builder: (context) => const PolicyGroupScreen(directCreate: true),
+      ),
+    );
+  }
+
+  // karing-v2：负载均衡配置入口（aa 2026-12-19）。
+  Future<void> onTapLoadBalance() async {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: PolicyGroupScreen.routeSettings(),
+        builder: (context) =>
+            const PolicyGroupScreen(loadBalance: true, directCreate: true),
       ),
     );
   }

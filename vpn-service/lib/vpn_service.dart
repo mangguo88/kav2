@@ -127,8 +127,9 @@ class FlutterVpnService {
   static void Function(FlutterVpnServiceState state, Map<String, String> params)?
       _stateCallback;
 
-  static void _fireState(FlutterVpnServiceState state) {
-    _stateCallback?.call(state, {});
+  static void _fireState(FlutterVpnServiceState state,
+      [Map<String, String> params = const {}]) {
+    _stateCallback?.call(state, params);
   }
 
   // karing-v2：安卓真核心 channel。原生侧 VpnServicePlugin/VpnServiceImpl
@@ -167,7 +168,11 @@ class FlutterVpnService {
       } else if (state == FlutterVpnServiceState.disconnected) {
         _serviceStartTime = null;
       }
-      _fireState(state);
+      final userStop = event?.toString() == 'disconnected:user_stop';
+      _fireState(
+        state,
+        userStop ? const {'reason': 'user_stop'} : const {'reason': 'native'},
+      );
     }, onError: (_) {});
   }
 
@@ -194,7 +199,15 @@ class FlutterVpnService {
   /// 只看 TCP 会误判：别的进程占着端口、或 core 只开了监听还没就绪，
   /// 都会让“已连接”变假阳性。GET /version 带 secret，200 才算通；
   /// 404 说明端点不存在（老版本核心），退回 TCP 判断，不恶化。
-  static Future<bool> _isClashApiReady() async {
+  /// karing-v2: lightweight fake-death probe for the watchdog.
+  /// GET /version with a generous timeout; unlike
+  /// clashiApiConnections it does not touch traffic snapshots.
+  static Future<bool> probeClashApiAlive() =>
+      _isClashApiReady(timeout: const Duration(seconds: 3));
+
+  static Future<bool> _isClashApiReady({
+    Duration timeout = const Duration(milliseconds: 500),
+  }) async {
     final port = _preparedConfig?.control_port ?? 0;
     final secret = _preparedConfig?.secret ?? '';
     if (port <= 0) {
@@ -203,19 +216,15 @@ class FlutterVpnService {
     HttpClient? client;
     try {
       client = HttpClient();
-      client.connectionTimeout = const Duration(milliseconds: 500);
+      client.connectionTimeout = timeout;
       final request = await client.getUrl(
         Uri.parse('http://127.0.0.1:$port/version'),
       );
       if (secret.isNotEmpty) {
         request.headers.set('Authorization', 'Bearer $secret');
       }
-      final response = await request.close().timeout(
-        const Duration(milliseconds: 500),
-      );
-      await response.drain().timeout(
-        const Duration(milliseconds: 500),
-      );
+      final response = await request.close().timeout(timeout);
+      await response.drain().timeout(timeout);
       if (response.statusCode == 200) {
         return true;
       }
@@ -695,7 +704,11 @@ class FlutterVpnService {
       if (identical(_serviceProcess, process)) {
         _serviceProcess = null;
         _serviceProcessExited = true;
-        _fireState(FlutterVpnServiceState.disconnected);
+        // karing-v2: tag the origin so the keepalive watchdog only
+        // reacts to a real core process exit, never to an explicit
+        // stop()/restart() disconnect (aa 2026-12-19).
+        _fireState(FlutterVpnServiceState.disconnected,
+            {'reason': 'process_exit', 'exit_code': '$code'});
       }
       logSink?.close().catchError((_) {});
       errSink?.close().catchError((_) {});
@@ -765,7 +778,7 @@ class FlutterVpnService {
       _prevDownloadTotal = 0;
       _prevTrafficAt = null;
       _serviceStartTime = null;
-      _fireState(FlutterVpnServiceState.disconnected);
+      _fireState(FlutterVpnServiceState.disconnected, const {'reason': 'stop'});
       return;
     }
     final process = _serviceProcess;
@@ -794,7 +807,7 @@ class FlutterVpnService {
     _prevDownloadTotal = 0;
     _prevTrafficAt = null;
     _serviceStartTime = null;
-    _fireState(FlutterVpnServiceState.disconnected);
+    _fireState(FlutterVpnServiceState.disconnected, const {'reason': 'stop'});
   }
 
   static Future<void> setSystemProxy(ProxyOption options) async {}
