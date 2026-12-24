@@ -62,8 +62,15 @@ class ImportConfirmResult {
   Set<String>? whiletList;
   bool? tun;
   bool mergePerapp;
+  // karing-v2：导入到指定分组的 groupid，空=不指定（覆盖原分组）。
+  String targetGroupId;
 
-  ImportConfirmResult({this.whiletList, this.tun, this.mergePerapp = false});
+  ImportConfirmResult({
+    this.whiletList,
+    this.tun,
+    this.mergePerapp = false,
+    this.targetGroupId = "",
+  });
 }
 
 class GroupHelper {
@@ -141,14 +148,29 @@ class GroupHelper {
       SetStateCallback? setstate,
     ) async {
       var settingConfig = SettingManager.getConfig();
+      // karing-v2: sub-options follow the internal capture (Android
+      // split mode captures via TUN internally), but the TUN switch
+      // itself shows the same value as the top/function bars: on
+      // only in global mode with tun.enable set (aa 2026-12-16).
       bool tunMode = await VPNService.getTunMode();
+      bool tunSwitch = await VPNService.getTunSwitchValue();
       List<GroupItemOptions> options = [
         GroupItemOptions(
           switchOptions: GroupItemSwitchOptions(
             name: tcontext.SettingsScreen.tunMode,
             tips: tcontext.SettingsScreen.tunModeTips,
-            switchValue: tunMode,
+            switchValue: tunSwitch,
             onSwitch: (bool value) async {
+              if (value &&
+                  settingConfig.proxyMode !=
+                      SettingConfig.proxyModeGlobal) {
+                await DialogUtils.showAlertDialog(
+                  context,
+                  "非全局模式不支持开启 TUN。分流规则按所选规则走，"
+                  "国内网站和软件直连；要全部走节点，先选全局模式再开 TUN。",
+                );
+                return;
+              }
               if (value && Platform.isWindows) {
                 bool admin = VPNService.isRunAsAdmin();
                 if (!admin) {
@@ -164,63 +186,6 @@ class GroupHelper {
             },
           ),
         ),
-        ...[
-          GroupItemOptions(
-            textFormFieldOptions: GroupItemTextFieldOptions(
-              name: "IPv4",
-              tips: "/24-/30",
-              hint: "10.20.0.1/30",
-              text: settingConfig.tun.ipv4Address.contains("/")
-                  ? settingConfig.tun.ipv4Address
-                  : settingConfig.tun.ipv4Address + "/30",
-              textWidthPercent: 0.7,
-              enabled: tunMode,
-              onChanged: (String value) {
-                if (NetworkUtils.isIpv4(value) ||
-                    NetworkUtils.isIpv4WithMask(value)) {
-                  settingConfig.tun.ipv4Address = value;
-                  SettingManager.setDirty(true);
-                }
-              },
-            ),
-          ),
-          GroupItemOptions(
-            textFormFieldOptions: GroupItemTextFieldOptions(
-              name: "IPv6",
-              tips: "/64-/126",
-              hint: "fdfe:dcba:9876::1/126",
-              text: settingConfig.tun.ipv6Address.contains("/")
-                  ? settingConfig.tun.ipv6Address
-                  : settingConfig.tun.ipv6Address + "/126",
-              textWidthPercent: 0.7,
-              enabled: tunMode,
-              onChanged: (String value) {
-                if (NetworkUtils.isIpv6(value) ||
-                    NetworkUtils.isIpv6WithMask(value)) {
-                  settingConfig.tun.ipv6Address = value;
-                  SettingManager.setDirty(true);
-                }
-              },
-            ),
-          ),
-          GroupItemOptions(
-            textFormFieldOptions: GroupItemTextFieldOptions(
-              name: tcontext.SettingsScreen.loopbackAddress,
-              text: settingConfig.tun.loopbackAddress,
-              hint: "10.7.0.1",
-              textWidthPercent: 0.5,
-              enabled: tunMode,
-              onChanged: (String value) {
-                if (NetworkUtils.isIpv4(value) ||
-                    NetworkUtils.isIpv6(value) ||
-                    value.isEmpty) {
-                  settingConfig.tun.loopbackAddress = value;
-                  SettingManager.setDirty(true);
-                }
-              },
-            ),
-          ),
-        ],
         ...[
           GroupItemOptions(
             timerIntervalPickerOptions: GroupItemTimerIntervalPickerOptions(
@@ -300,20 +265,6 @@ class GroupHelper {
             ),
           ),
         ],
-        if (Platform.isLinux) ...[
-          GroupItemOptions(
-            switchOptions: GroupItemSwitchOptions(
-              name: tcontext.SettingsScreen.tunAutoRedirect,
-              switchValue: settingConfig.tun.autoRedirect,
-              onSwitch: !tunMode
-                  ? null
-                  : (bool value) async {
-                      settingConfig.tun.autoRedirect = value;
-                      SettingManager.setDirty(true);
-                    },
-            ),
-          ),
-        ],
         ...[
           GroupItemOptions(
             switchOptions: GroupItemSwitchOptions(
@@ -327,17 +278,6 @@ class GroupHelper {
                   : (bool value) async {
                       settingConfig.tun.strictRoute = value;
                       SettingManager.setDirty(true);
-                    },
-            ),
-          ),
-          GroupItemOptions(
-            pushOptions: GroupItemPushOptions(
-              name: tcontext.SettingsScreen.tunRouteExclude,
-              tips: tcontext.SettingsScreen.tunRouteExcludeTips,
-              onPush: !tunMode
-                  ? null
-                  : () async {
-                      showTunRouteExclude(context);
                     },
             ),
           ),
@@ -436,18 +376,6 @@ class GroupHelper {
           ),
         ],
         if (Platform.isAndroid) ...[
-          GroupItemOptions(
-            switchOptions: GroupItemSwitchOptions(
-              name: tcontext.SettingsScreen.overrideAndroidVPN,
-              switchValue: settingConfig.tun.overrideAndroidVPN,
-              onSwitch: !tunMode
-                  ? null
-                  : (bool value) async {
-                      settingConfig.tun.overrideAndroidVPN = value;
-                      SettingManager.setDirty(true);
-                    },
-            ),
-          ),
           GroupItemOptions(
             switchOptions: GroupItemSwitchOptions(
               name: tcontext.SettingsScreen.allowBypass,
@@ -564,140 +492,6 @@ class GroupHelper {
       MaterialPageRoute(
         settings: GroupScreen.routeSettings("TUN"),
         builder: (context) => GroupScreen(title: "TUN", getOptions: getOptions),
-      ),
-    );
-  }
-
-  static Future<void> showTunRouteExclude(BuildContext context) async {
-    final tcontext = Translations.of(context);
-    Future<List<GroupItem>> getOptions(
-      BuildContext context,
-      SetStateCallback? setstate,
-    ) async {
-      var settingConfig = SettingManager.getConfig();
-      final tunAddress = settingConfig.tun.getAddress(settingConfig.ipStrategy);
-      List<GroupItemOptions> options0 = [
-        GroupItemOptions(
-          switchOptions: GroupItemSwitchOptions(
-            name: tcontext.meta.enable,
-            tips: tunAddress.join("\n"),
-            switchValue: settingConfig.tun.routeExclude,
-            onSwitch: (bool value) async {
-              settingConfig.tun.routeExclude = value;
-              SettingManager.setDirty(true);
-              setstate?.call();
-            },
-          ),
-        ),
-      ];
-      List<GroupItemOptions> options = [
-        if (Platform.isWindows || Platform.isAndroid) ...[
-          GroupItemOptions(
-            switchOptions: GroupItemSwitchOptions(
-              name: tcontext.SettingsScreen.tunRouteExcludeTUN,
-              tips: tunAddress.join("\n"),
-              switchValue: settingConfig.tun.routeExcludeAddressTun,
-              onSwitch: settingConfig.tun.routeExclude != true
-                  ? null
-                  : (bool value) async {
-                      settingConfig.tun.routeExcludeAddressTun = value;
-                      SettingManager.setDirty(true);
-                      setstate?.call();
-                    },
-            ),
-          ),
-        ],
-        GroupItemOptions(
-          switchOptions: GroupItemSwitchOptions(
-            name: tcontext.SettingsScreen.tunRouteExcludeMulticast,
-            tips: "224.0.0.0/4\nFF00::/8",
-            switchValue: settingConfig.tun.routeExcludeAddressMulticast,
-            onSwitch: settingConfig.tun.routeExclude != true
-                ? null
-                : (bool value) async {
-                    settingConfig.tun.routeExcludeAddressMulticast = value;
-                    SettingManager.setDirty(true);
-                    setstate?.call();
-                  },
-          ),
-        ),
-        if (Platform.isIOS) ...[
-          GroupItemOptions(
-            switchOptions: GroupItemSwitchOptions(
-              name: tcontext.SettingsScreen.hideVpn,
-              tips: "0.0.0.0/31\n::/127" + tcontext.SettingsScreen.hideVpnTips,
-              switchValue: settingConfig.ui.hideVpn,
-              onSwitch: settingConfig.tun.routeExclude != true
-                  ? null
-                  : (bool value) async {
-                      settingConfig.ui.hideVpn = value;
-                      SettingManager.setDirty(true);
-                      setstate?.call();
-                    },
-            ),
-          ),
-        ],
-      ];
-      List<GroupItemOptions> options1 = [];
-      for (var address in settingConfig.tun.routeExcludeAddress) {
-        options1.add(
-          GroupItemOptions(
-            removeOptions: GroupItemRemoveOptions(
-              name: address,
-              onRemove: () async {
-                settingConfig.tun.routeExcludeAddress.remove(address);
-                SettingManager.setDirty(true);
-                setstate?.call();
-              },
-            ),
-          ),
-        );
-      }
-
-      return [
-        GroupItem(options: options0),
-        GroupItem(options: options),
-        GroupItem(options: options1),
-      ];
-    }
-
-    await Navigator.push(
-      context,
-      MaterialPageRoute(
-        settings: GroupScreen.routeSettings("TunRouteExclude"),
-        builder: (context) => GroupScreen(
-          title: tcontext.SettingsScreen.tunRouteExclude,
-          getOptions: getOptions,
-          onDoneIcon: Icons.add,
-          onDone: (BuildContext context, SetStateCallback? setstate) async {
-            String? text = await DialogUtils.showTextInputDialog(
-              context,
-              "IP Cidr",
-              "",
-              "224.0.0.0/4",
-              null,
-              null,
-              (text) {
-                text = text.trim();
-                if (!NetworkUtils.isIpv4WithMask(text) &&
-                    !NetworkUtils.isIpv6WithMask(text)) {
-                  return false;
-                }
-                return text.isNotEmpty;
-              },
-            );
-            if (text != null &&
-                text.isNotEmpty &&
-                !SettingManager.getConfig().tun.routeExcludeAddress.contains(
-                  text,
-                )) {
-              SettingManager.getConfig().tun.routeExcludeAddress.add(text);
-              SettingManager.setDirty(true);
-              setstate?.call();
-            }
-            return false;
-          },
-        ),
       ),
     );
   }
@@ -912,67 +706,6 @@ class GroupHelper {
       BuildContext context,
       SetStateCallback? setstate,
     ) async {
-      var settingConfig = SettingManager.getConfig();
-
-      List<Tuple2<String?, String>> tupleStrings = [];
-      for (var i = 1; i <= SettingConfigItemStatistics.kMaxCacheDays; i++) {
-        tupleStrings.add(Tuple2("$i", "$i ${t.meta.days}"));
-      }
-      List<GroupItemOptions> options = [
-        GroupItemOptions(
-          switchOptions: GroupItemSwitchOptions(
-            name: tcontext.meta.enable,
-            tips: "",
-            switchValue: settingConfig.statistics.enable,
-            onSwitch: (bool value) async {
-              settingConfig.statistics.enable = value;
-              SettingManager.setDirty(true);
-            },
-          ),
-        ),
-        GroupItemOptions(
-          switchOptions: GroupItemSwitchOptions(
-            name: tcontext.meta.statisticsDataDesensitize,
-            tips: tcontext.meta.statisticsDataDesensitizeTips,
-            switchValue: settingConfig.statistics.dataDesensitize,
-            onSwitch: (bool value) async {
-              settingConfig.statistics.dataDesensitize = value;
-              SettingManager.setDirty(true);
-            },
-          ),
-        ),
-        GroupItemOptions(
-          stringPickerOptions: GroupItemStringPickerOptions(
-            name: t.meta.cache,
-            selected: settingConfig.statistics.cacheDays.toString(),
-            tupleStrings: tupleStrings,
-            onPicker: settingConfig.statistics.enable != true
-                ? null
-                : (String? selected) async {
-                    if (selected == null) {
-                      return;
-                    }
-                    settingConfig.statistics.cacheDays =
-                        int.tryParse(selected) ?? 7;
-                    SettingManager.setDirty(true);
-                  },
-          ),
-        ),
-        GroupItemOptions(
-          textFormFieldOptions: GroupItemTextFieldOptions(
-            name: "${tcontext.meta.cacheLimit}(MB)",
-            text: (settingConfig.statistics.cacheSizeLimitMB ?? "").toString(),
-            textWidthPercent: 0.4,
-            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-            enabled: settingConfig.statistics.enable == true,
-            onChanged: (String value) {
-              settingConfig.statistics.cacheSizeLimitMB = int.tryParse(value);
-              SettingManager.setDirty(true);
-            },
-          ),
-        ),
-      ];
-
       List<GroupItemOptions> options1 = [
         if (!bool.fromEnvironment("dart.vm.product") ||
             SettingManager.getConfig().dev.devMode) ...[
@@ -1005,7 +738,7 @@ class GroupHelper {
           ),
         ),
       ];
-      return [GroupItem(options: options), GroupItem(options: options1)];
+      return [GroupItem(options: options1)];
     }
 
     if (!context.mounted) {
@@ -1364,17 +1097,6 @@ class GroupHelper {
       List<GroupItemOptions> options0 = [
         GroupItemOptions(
           switchOptions: GroupItemSwitchOptions(
-            name: "TUN HijackDNS",
-            tips: tcontext.SettingsScreen.tunHijackTips,
-            switchValue: settingConfig.tun.hijackDns,
-            onSwitch: (bool value) async {
-              settingConfig.tun.hijackDns = value;
-              SettingManager.setDirty(true);
-            },
-          ),
-        ),
-        GroupItemOptions(
-          switchOptions: GroupItemSwitchOptions(
             name: tcontext.SettingsScreen.inboundDomainResolve,
             tips: tcontext.SettingsScreen.inboundDomainResolveTips(
               p: "${settingConfig.proxy.mixedRulePort},${settingConfig.proxy.mixedRuleNetSharePort}",
@@ -1479,9 +1201,7 @@ class GroupHelper {
               name: tcontext.SettingsScreen.dnsEnableRule,
               switchValue: settingConfig.dns.enableRule,
               tips: tcontext.SettingsScreen.dnsEnableRuleTips,
-              onSwitch: !settingConfig.tun.hijackDns
-                  ? null
-                  : (bool value) async {
+              onSwitch: (bool value) async {
                       settingConfig.dns.enableRule = value;
                       SettingManager.setDirty(true);
                     },
@@ -1491,9 +1211,7 @@ class GroupHelper {
             switchOptions: GroupItemSwitchOptions(
               name: tcontext.SettingsScreen.dnsEnableClientSubnet,
               switchValue: settingConfig.dns.enableClientSubnet,
-              onSwitch: !settingConfig.tun.hijackDns
-                  ? null
-                  : (bool value) async {
+              onSwitch: (bool value) async {
                       settingConfig.dns.enableClientSubnet = value;
                       SettingManager.setDirty(true);
                     },
@@ -1507,9 +1225,7 @@ class GroupHelper {
             selected: settingConfig.dns.proxyResolveMode.name,
             textWidthPercent: 0.4,
             tupleStrings: tupleStrings,
-            onPicker: !settingConfig.tun.hijackDns
-                ? null
-                : (String? selected) async {
+            onPicker: (String? selected) async {
                     if (selected == null ||
                         selected == settingConfig.dns.proxyResolveMode.name) {
                       return;
@@ -1699,7 +1415,7 @@ class GroupHelper {
         GroupItemOptions(
           pushOptions: GroupItemPushOptions(
             name: "单条设置链式代理",
-            tips: "全局一条链：所有流量先经过你选的前置代理节点，再走当前节点出去。只设一条链时用这个。给某个自定义组设了前置代理后，这里就失效了。",
+            tips: "全局一条链：所有流量先经过你选的前置代理节点，再走当前节点出去。只设一条链时用这个。",
             onPush: () async {
               await showDeversionChainProxy(context);
             },
@@ -1708,7 +1424,7 @@ class GroupHelper {
         GroupItemOptions(
           pushOptions: GroupItemPushOptions(
             name: "链式代理组设置",
-            tips: "按组设置：每个自动选择组可以单独设前置代理，组里节点自动挑最快的。给组设了前置代理后，全局那条链就失效了；链式代理以后会废弃，都用组里这个。",
+            tips: "按组设置：每个自动选择组可以单独设前置代理组，组里节点先经过前置组、再自动挑最快的出去。",
             onPush: () async {
               Navigator.push(
                 context,
@@ -2403,6 +2119,11 @@ class GroupHelper {
       }
     }
     bool mergePerapp = Platform.isAndroid;
+    // karing-v2：导入到指定分组 + 同步显示已创建分组数量（aa 2026-12-22）。
+    String targetGroupId = "";
+    final importGroups = ServerManager.getConfig().items
+        .where((e) => e.groupid != ServerManager.getUrltestGroupId())
+        .toList();
     Future<List<GroupItem>> getGroupOptions(StateSetter setState) async {
       List<GroupItemOptions> options = [
         GroupItemOptions(
@@ -2413,6 +2134,26 @@ class GroupHelper {
               myprofiles = value;
               setState(() {});
             },
+          ),
+        ),
+        GroupItemOptions(
+          stringPickerOptions: GroupItemStringPickerOptions(
+            name: "导入到指定分组（已创建 ${importGroups.length} 个分组）",
+            selected: targetGroupId,
+            tupleStrings: [
+              const Tuple2("", "不指定（覆盖原分组）"),
+              for (var g in importGroups)
+                Tuple2(
+                  g.groupid,
+                  "${g.remark.isEmpty ? g.groupid : g.remark} (${g.servers.length}个节点)",
+                ),
+            ],
+            onPicker: !myprofiles
+                ? null
+                : (String? selected) async {
+                    targetGroupId = selected ?? "";
+                    setState(() {});
+                  },
           ),
         ),
         GroupItemOptions(
@@ -2573,6 +2314,7 @@ class GroupHelper {
       whiletList: whiteList,
       tun: tun,
       mergePerapp: mergePerapp,
+      targetGroupId: myprofiles ? targetGroupId : "",
     );
   }
 
@@ -2657,12 +2399,28 @@ class GroupHelper {
       return;
     }
 
-    var error = await ServerManager.reloadFromZip(
-      zipPath,
-      whiteList: importResult.whiletList!,
-      tun: importResult.tun,
-      mergePerapp: importResult.mergePerapp,
-    );
+    // karing-v2：指定分组时我的配置走合并导入，不覆盖其他分组；
+    // 分流/设置等其余项仍按勾选覆盖。
+    final targetGroupId = importResult.targetGroupId;
+    final whiteList = Set<String>.of(importResult.whiletList!);
+    ReturnResultError? error;
+    if (targetGroupId.isNotEmpty) {
+      whiteList.remove(PathUtils.subscribeFileName());
+    }
+    if (whiteList.isNotEmpty) {
+      error = await ServerManager.reloadFromZip(
+        zipPath,
+        whiteList: whiteList,
+        tun: importResult.tun,
+        mergePerapp: importResult.mergePerapp,
+      );
+    }
+    if (error == null && targetGroupId.isNotEmpty) {
+      error = await ServerManager.importServersToGroup(
+        zipPath,
+        targetGroupId,
+      );
+    }
     if (!context.mounted) {
       return;
     }
@@ -2712,7 +2470,10 @@ class GroupHelper {
     int? proxyPort = started ? setting.proxy.mixedDirectPort : null;
 
     List<String> hosts = ips.split(",");
-    int targetPort = int.parse(port);
+    int? targetPort = int.tryParse(port);
+    if (targetPort == null || targetPort <= 0 || targetPort > 65535) {
+      return;
+    }
     String? targetHost;
     ReturnResult<String>? result;
 
@@ -3366,9 +3127,7 @@ class GroupHelper {
             tips: tcontext.SettingsScreen.dnsTypeDirectTips,
             text: direct.length == 1 ? direct[0] : "${direct[0]}...",
             textWidthPercent: 0.5,
-            onPush: !settingConfig.tun.hijackDns
-                ? null
-                : () async {
+            onPush: () async {
                     onTapByType(
                       context,
                       DNSType.dnsTypeDirect,
@@ -3383,9 +3142,7 @@ class GroupHelper {
             tips: tcontext.SettingsScreen.dnsTypeProxyTips,
             text: proxy.length == 1 ? proxy[0] : "${proxy[0]}...",
             textWidthPercent: 0.5,
-            onPush: !settingConfig.tun.hijackDns
-                ? null
-                : () async {
+            onPush: () async {
                     onTapByType(
                       context,
                       DNSType.dnsTypeProxy,
@@ -3395,20 +3152,6 @@ class GroupHelper {
           ),
         ),
       ];
-      List<GroupItemOptions> options1 = [
-        GroupItemOptions(
-          switchOptions: GroupItemSwitchOptions(
-            name: tcontext.SettingsScreen.dnsEnableStaticIPForResolver,
-            tips: tcontext.SettingsScreen.dnsEnableStaticIPForResolverTips,
-            switchValue: settingConfig.dns.enableStaticIPForResolver,
-            onSwitch: (bool value) async {
-              settingConfig.dns.enableStaticIPForResolver = value;
-              SettingManager.setDirty(true);
-            },
-          ),
-        ),
-      ];
-
       List<GroupItemOptions> options2 = [
         GroupItemOptions(
           pushOptions: GroupItemPushOptions(
@@ -3441,7 +3184,6 @@ class GroupHelper {
 
       return [
         GroupItem(options: options),
-        GroupItem(options: options1),
         GroupItem(options: options2),
       ];
     }

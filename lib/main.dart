@@ -43,12 +43,34 @@ void main(List<String> args) async {
   return;*/
 
   WidgetsFlutterBinding.ensureInitialized();
+  // KAV2 第一批全修（aa 2026-12-19 批准）：全局异常兜底。
+  // 框架异常与未捕获异步异常只记日志、不让应用直接崩掉；
+  // 不上报（统计/Sentry 通道已断开或为空实现）。
+  FlutterError.onError = (FlutterErrorDetails details) {
+    try {
+      Log.w(
+        'FlutterError: ${details.exceptionAsString()}\n${details.stack}',
+      );
+    } catch (err) {}
+    FlutterError.presentError(details);
+  };
+  WidgetsBinding.instance.platformDispatcher.onError =
+      (Object error, StackTrace stack) {
+    try {
+      Log.w('Uncaught error: $error\n$stack');
+    } catch (err) {}
+    return true;
+  };
   HttpOverridesUtils.install();
-  await LocaleSettings.useDeviceLocale();
-  await VPNService.initABI();
-  await RemoteConfigManager.init();
+  // karing-v2：启动优化（aa 2026-12-20），互不依赖的初始化并行跑，
+  // 不再首帧前串行等。SettingManager 后面 Sentry 检查要用，单独等。
+  await Future.wait([
+    LocaleSettings.useDeviceLocale(),
+    VPNService.initABI(),
+    RemoteConfigManager.init(),
+    BoardProviderManager.init(),
+  ]);
   await SettingManager.init();
-  await BoardProviderManager.init();
   if (!SettingManager.getConfig().disableAppImproveData) {
     await SentryUtilsPrivate.init(SettingConfig.kMaxDays.inDays);
   }
@@ -82,9 +104,23 @@ Future<void> run(List<String> args) async {
         break;
       }
       if (!Platform.isIOS) {
+        // karing-v2: CI builds increment the 4th version component
+        // (3004 + run*10 + attempt-1), so the package version no
+        // longer equals the builtin 1.2.27.3004. Only require the
+        // same 1.2.27 prefix and a numeric build component.
         String version = await AppUtils.getPackgetVersion();
-        final buildVersionParts = buildVersion.split(".");
-        if (buildVersion != version || buildVersionParts.length != 4) {
+        final parts = version
+            .split(".")
+            .where((part) => part.isNotEmpty)
+            .toList();
+        final buildParts = buildVersion.split(".");
+        final valid = parts.length == 4 &&
+            buildParts.length == 4 &&
+            parts[0] == buildParts[0] &&
+            parts[1] == buildParts[1] &&
+            parts[2] == buildParts[2] &&
+            int.tryParse(parts[3]) != null;
+        if (!valid) {
           startFailedReason = StartFailedReason.invalidVersion;
           break;
         }
@@ -155,11 +191,16 @@ Future<void> run(List<String> args) async {
       }
 
       if (!await WindowBounds.loadWindowBounds()) {
+        // karing-v2：没存过窗口大小时按默认宽度打开（aa 2026-12-23）。
+        await windowManager.setSize(
+          SettingConfigItemWindow.kDefaultWindowSize,
+        );
         await windowManager.center();
       }
     }
 
-    await AutoUpdateManager.init();
+    // karing-v2：更新检查不挡首帧，后台跑（aa 2026-12-20）。
+    unawaited(AutoUpdateManager.init());
 
     bool disableOrientation = await DeviceUtils.disableOrientation();
     if (!disableOrientation) {
@@ -188,13 +229,16 @@ Future<void> run(List<String> args) async {
       stacktrace,
     );
   }
-  try {
-    await FastCachedImageConfig.init(subDir: AppUtils.getName());
-    SettingConfigItemUIScreen.fastCachedImageConfigInited = true;
-  } catch (err, stacktrace) {
-    SettingConfigItemUIScreen.fastCachedImageConfigInited = false;
-    Log.w("FastCachedImageConfig.init() exception: ${err.toString()}");
-  }
+  // karing-v2：图片缓存初始化不挡首帧，后台跑完再置标记（aa 2026-12-20）。
+  unawaited(() async {
+    try {
+      await FastCachedImageConfig.init(subDir: AppUtils.getName());
+      SettingConfigItemUIScreen.fastCachedImageConfigInited = true;
+    } catch (err, stacktrace) {
+      SettingConfigItemUIScreen.fastCachedImageConfigInited = false;
+      Log.w("FastCachedImageConfig.init() exception: ${err.toString()}");
+    }
+  }());
   if (Platform.isAndroid) {
     SystemUiOverlayStyle systemUiOverlayStyle = const SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,

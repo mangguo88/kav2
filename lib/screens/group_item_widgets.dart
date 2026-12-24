@@ -11,6 +11,7 @@ import 'package:kav2/screens/group_item_options.dart';
 import 'package:kav2/screens/theme_define.dart';
 import 'package:kav2/screens/widgets/sheet.dart';
 import 'package:kav2/screens/widgets/text_field.dart';
+import 'package:kav2/screens/widgets/square_switch.dart';
 
 class GroupItemText extends StatelessWidget {
   const GroupItemText({super.key, required this.options});
@@ -184,7 +185,7 @@ class GroupItemSwitch extends StatelessWidget {
         ),
         SizedBox(
           width: 60,
-          child: Switch.adaptive(
+          child: SquareSwitch(
             value: options.switchValue ?? false,
             activeThumbColor: Colors.white,
             activeTrackColor: ThemeDefine.kColorGreenBright,
@@ -282,7 +283,9 @@ class GroupItemPush extends StatelessWidget {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.start,
         children: [
-          if ((options.tips != null) && options.tips!.isNotEmpty) ...[
+          if (!options.tipsAtEnd &&
+              (options.tips != null) &&
+              options.tips!.isNotEmpty) ...[
             InkWell(
               onTap: () {
                 DialogUtils.showAlertDialog(context, options.tips!);
@@ -331,6 +334,20 @@ class GroupItemPush extends StatelessWidget {
               ),
             ),
           ),
+          if (options.tipsAtEnd &&
+              (options.tips != null) &&
+              options.tips!.isNotEmpty) ...[
+            InkWell(
+              onTap: () {
+                DialogUtils.showAlertDialog(context, options.tips!);
+              },
+              child: Tooltip(
+                message: options.tips,
+                child: const Icon(Icons.info_outlined, size: 26),
+              ),
+            ),
+            const SizedBox(width: 5),
+          ],
           Icon(Icons.arrow_forward_ios_rounded, size: 14),
         ],
       ),

@@ -519,6 +519,9 @@ class SingboxInboundMixedOptions extends SingboxInboundListenOptions {
   String type = "mixed";
   String tag = "";
   bool set_system_proxy = false;
+  // karing-v2: inbound auth users; empty means no auth (sing-box
+  // mixed/socks/http "users" field).
+  List<Map<String, String>> users = [];
 
   SingboxInboundMixedOptions({this.tag = "", this.set_system_proxy = false});
 
@@ -526,6 +529,7 @@ class SingboxInboundMixedOptions extends SingboxInboundListenOptions {
   Map<String, dynamic> toJson() => {
         'type': type,
         'tag': tag,
+        if (users.isNotEmpty) 'users': users,
         // karing-v2: set_system_proxy is a karing Windows core extension;
         // official sing-box (Android libbox) rejects unknown fields.
         if (Platform.isWindows) 'set_system_proxy': set_system_proxy,
@@ -537,6 +541,9 @@ class SingboxInboundSocksOptions extends SingboxInboundListenOptions {
   String type = "socks";
   String tag = "";
   bool set_system_proxy = false;
+  // karing-v2: inbound auth users; empty means no auth (sing-box
+  // mixed/socks/http "users" field).
+  List<Map<String, String>> users = [];
 
   SingboxInboundSocksOptions({this.tag = "", this.set_system_proxy = false});
 
@@ -544,6 +551,7 @@ class SingboxInboundSocksOptions extends SingboxInboundListenOptions {
   Map<String, dynamic> toJson() => {
         'type': type,
         'tag': tag,
+        if (users.isNotEmpty) 'users': users,
         // karing-v2: set_system_proxy is a karing Windows core extension;
         // official sing-box (Android libbox) rejects unknown fields.
         if (Platform.isWindows) 'set_system_proxy': set_system_proxy,
@@ -555,6 +563,9 @@ class SingboxInboundHttpOptions extends SingboxInboundListenOptions {
   String type = "http";
   String tag = "";
   bool set_system_proxy = false;
+  // karing-v2: inbound auth users; empty means no auth (sing-box
+  // mixed/socks/http "users" field).
+  List<Map<String, String>> users = [];
 
   SingboxInboundHttpOptions({this.tag = "", this.set_system_proxy = false});
 
@@ -562,6 +573,7 @@ class SingboxInboundHttpOptions extends SingboxInboundListenOptions {
   Map<String, dynamic> toJson() => {
         'type': type,
         'tag': tag,
+        if (users.isNotEmpty) 'users': users,
         // karing-v2: set_system_proxy is a karing Windows core extension;
         // official sing-box (Android libbox) rejects unknown fields.
         if (Platform.isWindows) 'set_system_proxy': set_system_proxy,
@@ -1219,8 +1231,27 @@ class SingboxConfigBuilder {
 
       inbounds.add(tun.toJson());
     }
+    // karing-v2: accounts set in the UI must really authenticate.
+    // Local Mixed account always applies; the network-share account
+    // applies while other hosts may connect. Both are valid on the
+    // shared inbounds (same ports serve local and LAN clients).
+    List<Map<String, String>> inboundUsers = [];
+    void addInboundUser(String username, String password) {
+      if (username.isNotEmpty &&
+          password.isNotEmpty &&
+          !inboundUsers.any((u) => u['username'] == username)) {
+        inboundUsers.add({'username': username, 'password': password});
+      }
+    }
+
+    addInboundUser(
+        setting.proxy.socksLocalUsername, setting.proxy.socksLocalPassword);
+    if (setting.proxy.getAllowAllInbounds()) {
+      addInboundUser(setting.proxy.socksUsername, setting.proxy.socksPassword);
+    }
     {
       SingboxInboundMixedOptions mixed = SingboxInboundMixedOptions();
+      mixed.users = inboundUsers;
       mixed.tag = kInboundTagMixedDirect;
       mixed.listen = setting.proxy.host;
       mixed.listen_port = setting.proxy.mixedDirectPort;
@@ -1229,6 +1260,7 @@ class SingboxConfigBuilder {
     }
     {
       SingboxInboundMixedOptions mixed = SingboxInboundMixedOptions();
+      mixed.users = inboundUsers;
       mixed.tag = kInboundTagMixedProxy;
       mixed.listen = setting.proxy.host;
       mixed.listen_port = setting.proxy.mixedForwordPort;
@@ -1237,6 +1269,7 @@ class SingboxConfigBuilder {
     }
     {
       SingboxInboundMixedOptions mixed = SingboxInboundMixedOptions();
+      mixed.users = inboundUsers;
       mixed.tag = kInboundTagMixedRule;
       mixed.listen = setting.proxy.host;
       mixed.listen_port = setting.proxy.mixedRulePort;
@@ -1253,6 +1286,7 @@ class SingboxConfigBuilder {
         : setting.proxy.socksPort;
     if (socksPort > 0) {
       SingboxInboundSocksOptions socks = SingboxInboundSocksOptions();
+      socks.users = inboundUsers;
       socks.tag = kInboundTagSocks;
       socks.listen = setting.proxy.host;
       socks.listen_port = socksPort;
@@ -1262,6 +1296,7 @@ class SingboxConfigBuilder {
     //独立 HTTP 入站：端口为 0 表示不启用；路由走向与 SOCKS 入站一致。
     if (setting.proxy.httpPort > 0) {
       SingboxInboundHttpOptions http = SingboxInboundHttpOptions();
+      http.users = inboundUsers;
       http.tag = kInboundTagHttp;
       http.listen = setting.proxy.host;
       http.listen_port = setting.proxy.httpPort;
@@ -1352,6 +1387,66 @@ class SingboxConfigBuilder {
       urltest.outbounds.addAll(value);
       newoutbounds.add(urltest.toJson());
     });*/
+      // karing-v2: per-group front (chain) proxy. sing-box urltest
+      // itself rejects a detour field (1.14 check), so each member
+      // outbound dials through the front group tag instead. Guards:
+      // front group must exist in this config, no preProxy cycles,
+      // members already in the front group are skipped (self-loop),
+      // and an existing detour is never overwritten.
+      {
+        var customUrltests = ServerManager.getCustomGroup().urltests;
+        var byRemark = {for (var u in customUrltests) u.remark: u};
+        Set<String> presentTags = {};
+        for (var outbound in outbounds) {
+          if (outbound["tag"] is String) presentTags.add(outbound["tag"]);
+        }
+        Set<String> memberTagsOf(dynamic ul) {
+          Set<String> tags = {};
+          for (var tag in ul.tags) {
+            if (presentTags.contains(tag)) tags.add(tag);
+          }
+          for (var reg in ul.regexs) {
+            tags.addAll(ServerManager.searchTagsIn(presentTags, reg));
+          }
+          return tags;
+        }
+
+        for (var ul in customUrltests) {
+          if (ul.preProxy.isEmpty || ul.preProxy == ul.remark) continue;
+          var pre = byRemark[ul.preProxy];
+          if (pre == null) continue;
+          String preTag = ServerManager.getUrltestTagForCustom(ul.preProxy);
+          if (!presentTags.contains(preTag)) continue;
+          var seen = <String>{ul.remark};
+          var cur = ul.preProxy;
+          bool cycle = false;
+          while (cur.isNotEmpty) {
+            if (!seen.add(cur)) {
+              cycle = true;
+              break;
+            }
+            cur = byRemark[cur]?.preProxy ?? "";
+          }
+          if (cycle) continue;
+          Set<String> preMembers = memberTagsOf(pre);
+          Set<String> members = memberTagsOf(ul);
+          for (var outbound in outbounds) {
+            String? tag = outbound["tag"];
+            String? type = outbound["type"];
+            if (tag == null || !members.contains(tag)) continue;
+            if (preMembers.contains(tag)) continue;
+            if (type == kOutboundTypeUrltest ||
+                type == kOutboundTypeSelector ||
+                type == kOutboundTypeBlock ||
+                type == kOutboundTypeDirect) {
+              continue;
+            }
+            if (outbound["detour"] == null || outbound["detour"] == "") {
+              outbound["detour"] = preTag;
+            }
+          }
+        }
+      }
       if (frontProxy.isNotEmpty) {
         Set<String> outboundDetours = {};
         Set<String> chainTags = {};
@@ -1380,7 +1475,14 @@ class SingboxConfigBuilder {
           for (var outbound in outbounds) {
             String? tag = outbound["tag"];
             String? type = outbound["type"];
+            // karing-v2: sing-box rejects detour on urltest/selector/
+            // block (unknown field) and on direct (unsupported), all
+            // verified with sing-box 1.14 check; only real proxy
+            // outbounds dial through the chain. Direct stays direct.
             if (type != kOutboundTypeUrltest &&
+                type != kOutboundTypeSelector &&
+                type != kOutboundTypeBlock &&
+                type != kOutboundTypeDirect &&
                 tag != null &&
                 tag != "127.0.0.1" &&
                 tag != "" &&
@@ -1725,6 +1827,13 @@ class SingboxConfigBuilder {
       "protocol": kOutboundTypeDns,
       "action": "hijack-dns",
     });
+    if (setting.privateDirect) {
+      route.rules.add({
+        "ip_is_private": true,
+        "outbound": kOutboundTagDirect,
+        "name": "ip_is_private",
+      });
+    }
     bool enableFakeIp = setting.dns.proxyResolveMode ==
         SettingConfigItemDNSProxyResolveMode.fakeip;
 
@@ -1740,8 +1849,56 @@ class SingboxConfigBuilder {
       // 只在数据可用时加（codes 校验与自定义规则里 geosite/geoip 的写法一致，
       // 避免引用不存在的规则集导致核心加载失败）；不依赖
       // setting.ruleSets.enableGeoSite/enableGeoIp——模式本身就是用户的明确选择。
-      if (bypassMode) {
-        if (sitecodesHashCode.contains("cn".hashCode)) {
+      {
+        // karing-v2: do NOT resolve first. A leading resolve action
+        // forces every domain connection through core DNS before any
+        // domain rule can match; when that resolve fails (or returns
+        // a fake IP) the connection dies before the outbound and
+        // never shows in the connection list (aa 2026-12-20: YouTube
+        // missing entirely while alive.github.com via node and
+        // Bilibili direct both worked). Resolve belongs right before
+        // the geoip:cn expect-IPs fallback, after domain rules.
+        // YouTube/Google video explicitly via current node, with
+        // proxy DNS, so a polluted/CN answer can never send it direct.
+        route.rules.add({
+          "domain_suffix": [
+            "youtube.com",
+            "googlevideo.com",
+            "ytimg.com",
+            "ggpht.com",
+            "youtube-nocookie.com",
+          ],
+          "outbound": tagCurrent,
+          "name": "youtube[current]",
+        });
+        dnsOptions.rules.add({
+          "domain_suffix": [
+            "youtube.com",
+            "googlevideo.com",
+            "ytimg.com",
+            "ggpht.com",
+            "youtube-nocookie.com",
+          ],
+          "server": kDnsTagProxy,
+          "name": "youtube[proxy][dns]",
+        });
+        // B站与 B站 CDN 明确直连（数据里有 bilibili/bilibili-cdn 分类）。
+        for (final code in ["bilibili", "bilibili-cdn"]) {
+          if (sitecodesHashCode.contains(code.hashCode)) {
+            geoSiteRuleSets.add(code);
+            route.rules.add({
+              'rule_set': [getGeoSiteTag(code)],
+              'outbound': kOutboundTagDirect,
+              "name": "$code[geosite]",
+            });
+            dnsOptions.rules.add({
+              "rule_set": [getGeoSiteTag(code)],
+              "server": kDnsTagDirect,
+              "name": "$code[geosite][dns]",
+            });
+          }
+        }
+        if (bypassMode && sitecodesHashCode.contains("cn".hashCode)) {
           geoSiteRuleSets.add("cn");
           route.rules.add({
             'rule_set': [getGeoSiteTag("cn")],
@@ -1755,14 +1912,8 @@ class SingboxConfigBuilder {
             "name": "cn[geosite][dns]",
           });
         }
-        if (ipcodesHashCode.contains("cn".hashCode)) {
-          geoIpRuleSets.add("cn");
-          route.rules.add({
-            'rule_set': [getGeoIpTag("cn")],
-            'outbound': kOutboundTagDirect,
-            "name": "cn[geoip]",
-          });
-        }
+        // geoip:cn moved after diversion rules (see expect-IPs
+        // fallback below) so domain rules match first.
       }
 
       // karing-v2：第 40 点 v2rayN 路由：B 开着时，把当前方案里启用的规则
@@ -2404,6 +2555,29 @@ class SingboxConfigBuilder {
         }
       }
 
+      // karing-v2: expect-IPs fallback after the user's v2/ka rules
+      // so it never preempts them: a domestic domain missed by
+      // geosite resolves to a CN IP and goes direct instead of
+      // buffering through the node (Bilibili CDN). Resolve sits
+      // here, not at the top, and is skipped in fakeip mode (a fake
+      // IP never matches geoip:cn and dialing it breaks the
+      // connection); domain rules above already decided the rest.
+      if (!enableFakeIp && ipcodesHashCode.contains("cn".hashCode)) {
+        if (allInboundTags.isNotEmpty) {
+          route.rules.add({
+            "inbound": allInboundTags,
+            "action": "resolve",
+            "strategy": setting.ipStrategy.name,
+            "name": "resolve[expect-ips]",
+          });
+        }
+        geoIpRuleSets.add("cn");
+        route.rules.add({
+          'rule_set': [getGeoIpTag("cn")],
+          'outbound': kOutboundTagDirect,
+          "name": "cn[geoip][expect-ips]",
+        });
+      }
       if (regionCode.isNotEmpty) {
         if (!geositeSetted) {
           geositeSetted = true;
@@ -2529,14 +2703,6 @@ class SingboxConfigBuilder {
         "rewrite_ttl": 1,
         "disable_cache": true,
         "name": "[dns-fakeip]",
-      });
-    }
-
-    if (setting.privateDirect) {
-      route.rules.add({
-        "ip_is_private": true,
-        "outbound": kOutboundTagDirect,
-        "name": "ip_is_private",
       });
     }
 
@@ -2734,6 +2900,8 @@ class SingboxConfigBuilder {
     values.remove("ip");
     values.remove("attach");
     values.remove("latency");
+    values.remove("latency_time");
+    values.remove("_type");
     values.remove("outlet_ip");
     values.remove("outlet_region");
     // karing-v2：第 82 点：只存不发的字段绝不能进生成配置——
@@ -2747,6 +2915,8 @@ class SingboxConfigBuilder {
     // 这里当安全网（旧节点还带着 mux 时也不让它漏进去）。
     values.remove("finalmask");
     values.remove("mux");
+    // karing-v2: core_type 是节点内核选择（sing_box/xray），只存节点数据，sing-box 不认。
+    values.remove("core_type");
     // karing-v2: tls_fragment / tls.tls_tricks are hiddify/karing core
     // extensions; official sing-box (Android) rejects them.
     if (!Platform.isWindows) {
