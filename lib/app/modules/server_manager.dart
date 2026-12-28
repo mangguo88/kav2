@@ -30,6 +30,7 @@ import 'package:kav2/app/utils/singbox_config_builder.dart';
 import 'package:kav2/app/utils/singbox_dns.dart';
 import 'package:kav2/app/utils/singbox_outbound.dart';
 import 'package:kav2/app/utils/tag_gen.dart';
+import 'package:kav2/app/utils/tsubasa_core_manager.dart';
 import 'package:kav2/app/utils/zip_utils.dart';
 import 'package:kav2/i18n/strings.g.dart';
 import 'package:path/path.dart' as path;
@@ -1257,7 +1258,12 @@ class ServerManager {
       return ReturnResultError("no server to test");
     }
     if (item.testLatency.isNotEmpty) {
-      return ReturnResultError("already testing");
+      if (_testingOutboundServerLatency.isEmpty) {
+        item.testLatency.clear();
+        item.testLatencyIndepends.clear();
+      } else {
+        return ReturnResultError("already testing");
+      }
     }
     for (var server in item.servers) {
       if (item.testLatency.contains(server.tag)) {
@@ -1295,7 +1301,11 @@ class ServerManager {
       return ReturnResultError("no server to test");
     }
     if (item.testLatencyIndepends.contains(tag)) {
-      return ReturnResultError("already testing");
+      if (!_testingOutboundServerLatency.containsKey("$groupid|$tag")) {
+        item.testLatencyIndepends.remove(tag);
+      } else {
+        return ReturnResultError("already testing");
+      }
     }
 
     // Check if this specific subscription is updating
@@ -1307,7 +1317,6 @@ class ServerManager {
       if (server.tag != tag) {
         continue;
       }
-
       item.testLatencyIndepends.add(server.tag);
     }
     _onEventTestOutboundLatency.forEach((key, valueCallback) {
@@ -1486,16 +1495,27 @@ class ServerManager {
     late ReturnResult<String> result;
     int tryTimes = item.testLatencyAutoRemove ? 3 : 1;
     for (int times = 0; times < tryTimes; ++times) {
-      result = await ClashApi.getDelay(
-        settings.proxy.controlPort,
-        tag,
-        settings.urlTestTimeout,
-        url: settings.urlTest,
-      );
+      if (config.type == "tsubasa") {
+        final ms = await TsubasaCoreManager.testLatency(
+                config, settings.urlTest, settings.urlTestTimeout)
+            .timeout(const Duration(seconds: 20), onTimeout: () => null);
+        result = ms == null
+            ? ReturnResult(error: ReturnResultError("tsubasa 测延迟失败"))
+            : ReturnResult(data: ms.toString());
+      } else {
+        result = await ClashApi.getDelay(
+          settings.proxy.controlPort,
+          tag,
+          settings.urlTestTimeout,
+          url: settings.urlTest,
+        );
+      }
       if (result.error == null) {
         // karing-v2：冷测预热（aa 2026-12-20），第一次含 DNS+握手+TLS
         // 偏高，成功后再测一次取较小值，更接近 v2rayN 的数值。
-        var second = await ClashApi.getDelay(
+        var second = config.type == "tsubasa"
+            ? result
+            : await ClashApi.getDelay(
           settings.proxy.controlPort,
           tag,
           settings.urlTestTimeout,
@@ -1510,7 +1530,7 @@ class ServerManager {
             result = second;
           }
         }
-        if (settings.latencyCheckResoveIP) {
+        if (settings.latencyCheckResoveIP && config.type != "tsubasa") {
           ReturnResult<HttpRequestResponse> httpresult =
               await ClashApi.getHttpRequestByProxy(
                 settings.proxy.controlPort,
@@ -1700,6 +1720,10 @@ class ServerManager {
     item.updateDuration = duration;
 
     diversionGroupItem.groupid = item.groupid;
+    // karing-v2 (aa 2026-12-28 全面排查)：单链接建组也要保存
+    // 原链接，不然编辑分组链接框为空、查重永不命中可重复建组。
+    // http(s) 时 AutoConfUtils 会覆盖成规范化地址，不冲突。
+    item.urlOrPath = urlOrPath;
     ReturnResultError? error = await AutoConfUtils.tryConvert(
       urlOrPath,
       local,

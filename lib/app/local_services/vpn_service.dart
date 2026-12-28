@@ -27,6 +27,7 @@ import 'package:kav2/app/utils/ruleset_codes_utils.dart';
 import 'package:kav2/app/utils/singbox_config_builder.dart';
 import 'package:kav2/app/utils/windows_system_proxy.dart';
 import 'package:kav2/app/utils/xray_config_builder.dart';
+import 'package:kav2/app/utils/tsubasa_core_manager.dart';
 import 'package:kav2/app/utils/xray_core_manager.dart';
 import 'package:launch_at_startup/launch_at_startup.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -60,7 +61,14 @@ class VPNService {
   static DateTime? _lastWatchdogRestartAt;
   static Timer? _healthTimer;
   static int _healthFailures = 0;
+  static int _tsubasaReviveTries = 0;
   static bool _inWatchdogRestart = false;
+  // karing-v2 (aa 2026-12-26): service started only to test latency
+  // must not take over traffic: no TUN inbound, no system-proxy
+  // change, no tsubasa native tunnel, no watchdog restart. Only a
+  // user-started node captures traffic. Biz.isTestOnlyServiceStart
+  // delegates here so config generation sees the same flag.
+  static bool testOnlyServiceStart = false;
 
   // karing-v2 (aa 2026-12-19): only a real core process exit (or an
   // Android native disconnect) may trigger the watchdog. Explicit
@@ -69,6 +77,9 @@ class VPNService {
   // core is alive. Debounce: wait, then re-check the core is really
   // down before restarting; at most one restart per 30s, max 3.
   static void _scheduleWatchdogRestart(Map<String, String> params) {
+    if (testOnlyServiceStart) {
+      return;
+    }
     final reason = params['reason'] ?? '';
     if (reason == 'user_stop') {
       // Android notification/revoke manual stop: user intent off.
@@ -139,7 +150,8 @@ class VPNService {
         // The disconnected handler cleaned the system proxy; put it
         // back the same way restart() does, else the browser stops
         // being captured after a watchdog restart.
-        if (Platform.isWindows &&
+        if (!testOnlyServiceStart &&
+            Platform.isWindows &&
             SettingManager.getConfig().proxy.autoSetSystemProxy) {
           await setSystemProxy(
             SettingManager.getConfig().proxyMode !=
@@ -222,6 +234,34 @@ class VPNService {
           _healthFailures = 0;
           return;
         }
+        // karing-v2 (aa 2026-12-27): sing-box green is not enough
+        // for a tsubasa node. If the native tunnel died after start
+        // (adapter failure a few seconds in), nothing revived it
+        // and no traffic ever entered it. Revive here, capped so a
+        // hard failure (no admin rights) does not loop forever;
+        // the exit reason stays visible in the right panel/log.
+        if (Platform.isWindows &&
+            !testOnlyServiceStart &&
+            _current.type == "tsubasa" &&
+            SettingManager.getConfig().ruleSets.enableTsubasaRouting &&
+            !TsubasaCoreManager.isRunning) {
+          if (_tsubasaReviveTries < 3) {
+            _tsubasaReviveTries++;
+            Log.w("VPNService health: tsubasa tunnel dead, "
+                "revive try $_tsubasaReviveTries/3 "
+                "last=${TsubasaCoreManager.lastExitInfo}");
+            final err = await _ensureTsubasaNative();
+            if (err == null && TsubasaCoreManager.isRunning) {
+              _tsubasaReviveTries = 0;
+              Log.w("VPNService health: tsubasa tunnel revived");
+            } else {
+              Log.w("VPNService health: tsubasa revive failed "
+                  "${err?.message ?? TsubasaCoreManager.lastExitInfo}");
+            }
+          }
+          return;
+        }
+        _tsubasaReviveTries = 0;
         if (await FlutterVpnService.probeClashApiAlive()) {
           _healthFailures = 0;
           return;
@@ -462,9 +502,10 @@ class VPNService {
       // TUN off: proxy-only capture so shield start networks without
       // TUN; TUN on: capture flag only for global (system proxy rule).
       SettingManager.getConfig().tun.appendHttpProxy =
-          !SettingManager.getConfig().tun.enable ||
-          SettingManager.getConfig().proxyMode ==
-              SettingConfig.proxyModeGlobal;
+          !testOnlyServiceStart &&
+          (!SettingManager.getConfig().tun.enable ||
+              SettingManager.getConfig().proxyMode ==
+                  SettingConfig.proxyModeGlobal);
     }
     bool reinstall = await _prepareConfig();
     if (reinstall) {
@@ -545,7 +586,13 @@ class VPNService {
     // 规则/绕过大陆/直连模式下重载也不碰系统代理。
     // aa 2026-12-14: system proxy = TUN on AND global routing rule;
     // anything else closes ours. Proxy switch does not control it.
-    if (Platform.isWindows) {
+    // karing-v2 (aa 2026-12-27): reload/restart must also revive
+    // a dead tsubasa native tunnel (see _ensureTsubasaNative).
+    final tsubasaErr = await _ensureTsubasaNative();
+    if (tsubasaErr != null) {
+      return tsubasaErr;
+    }
+    if (Platform.isWindows && !testOnlyServiceStart) {
       // karing-v2: like v2rayN auto-config, system proxy captures
       // traffic whenever running (split rules then decide direct
       // vs node); only direct mode leaves it off (aa 2026-12-16).
@@ -559,12 +606,35 @@ class VPNService {
     return null;
   }
 
+  // karing-v2 (aa 2026-12-27): a user-started tsubasa node must
+  // have its native tunnel actually running. Paths that skip
+  // setServer (watchdog restart) or raced a test-only stop could
+  // leave sing-box green with the tunnel dead and no traffic.
+  // Revive it here; test-only starts never launch it.
+  static Future<ReturnResultError?> _ensureTsubasaNative() async {
+    if (testOnlyServiceStart ||
+        !Platform.isWindows ||
+        _current.type != "tsubasa" ||
+        !SettingManager.getConfig().ruleSets.enableTsubasaRouting) {
+      return null;
+    }
+    if (!TsubasaCoreManager.isRunning) {
+      final err = await TsubasaCoreManager.startSocks(_current);
+      if (err != null) {
+        return ReturnResultError(err, report: false);
+      }
+    }
+    return null;
+  }
+
   static Future<ReturnResultError?> start(Duration timeout) async {
     _operationInProgress = true;
     try {
-      final err = await _startInner(timeout);
+      var err = await _startInner(timeout);
+      err ??= await _ensureTsubasaNative();
       if (err == null) {
-        _wantRunning = true;
+        _wantRunning = !testOnlyServiceStart;
+        _tsubasaReviveTries = 0;
         if (!_inWatchdogRestart) {
           _watchdogTries = 0;
         }
@@ -671,7 +741,8 @@ class VPNService {
   // isOurProxyEnabled 按地址+端口认“自己的代理”时会把 v2ray 的
   // 代理也认成自己的、顺手清掉，系统代理一关 v2ray 就断了。
   // 启动时 KAV2 本来就没连过，没资格动代理；只杀进程、不清代理。
-  static Future<void> stop({bool clearSystemProxy = true}) async {
+  static Future<void> stop(
+      {bool clearSystemProxy = true, bool stopTsubasa = true}) async {
     _wantRunning = false;
     _watchdogTimer?.cancel();
     _watchdogTries = 0;
@@ -686,6 +757,12 @@ class VPNService {
     await FlutterVpnService.stop();
     if (Platform.isWindows) {
       await XrayCoreManager.stop();
+      // karing-v2 (aa 2026-12-27): test-only cleanup passes
+      // stopTsubasa:false; it never launched the native tunnel,
+      // so it must not kill a user-started one.
+      if (stopTsubasa) {
+        await TsubasaCoreManager.stop();
+      }
     }
 
     if (Platform.isWindows) {
@@ -698,6 +775,9 @@ class VPNService {
   }
 
   static Future<void> setSystemProxy(bool enable) async {
+    // karing-v2 (aa 2026-12-27): tsubasa now runs as a local SOCKS
+    // outbound inside sing-box, so system proxy must stay ON like
+    // any other node; forcing it off left the browser uncaptured.
     if (Platform.isAndroid) {
       // karing-v2: Android system proxy = proxy-only VPN (http_proxy,
       // no routes) when TUN is off; with TUN on it appends http proxy.
@@ -780,6 +860,14 @@ class VPNService {
   }
 
   static Future<bool> getTunMode() async {
+    // karing-v2 (aa 2026-12-26): latency-test-only start never
+    // captures via TUN, whatever the saved TUN/global settings.
+    if (testOnlyServiceStart) {
+      return false;
+    }
+    // karing-v2 (aa 2026-12-27): tsubasa is a SOCKS outbound now,
+    // sing-box TUN (global mode) captures and routes into it like
+    // any node; no second adapter fights for the default route.
     // karing-v2: TUN only in global mode, all platforms incl. Windows
     // (aa 2026-12-16). Split mode never captures via TUN; Android
     // keeps proxy-only VPN carrying http_proxy for split rules.
@@ -1186,6 +1274,10 @@ class VPNService {
       String? hostAddress,
       String secret,
       String savePath) async {
+    // karing-v2 (aa 2026-12-27): record current before building
+    // the config; getTunMode()/setSystemProxy() read _current
+    // during generation and must see this node, not the previous.
+    _current = currentServer;
     dynamic selectOutbound;
 
     Map<String, List<String>> testGroupTags = {};
@@ -1357,6 +1449,23 @@ class VPNService {
     // referenced by diversion rules) runs on a real Xray balancer,
     // not silently as urltest. One xray process, one socks inbound
     // per group, combined with a single Xray current node if any.
+    // karing-v2: tsubasa规则（aa 2026-12-25，2026-12-27 改架构）：
+    // 当前节点是 tsubasa 时拉起 yamabiko SOCKS 模式常驻，sing-box
+    // 出站指向它分流；原生 TUN 需管理员且抢路由已弃用。
+    if (TsubasaCoreManager.isTsubasa(currentServer) &&
+        !testOnlyServiceStart) {
+      if (!SettingManager.getConfig().ruleSets.enableTsubasaRouting) {
+        return ReturnResultError(
+            "tsubasa规则开关已关，请打开后再启动 tsubasa 节点",
+            report: false);
+      }
+      final tsubasaErr = await TsubasaCoreManager.startSocks(currentServer);
+      if (tsubasaErr != null) {
+        return ReturnResultError(tsubasaErr, report: false);
+      }
+    } else if (Platform.isWindows && !testOnlyServiceStart) {
+      await TsubasaCoreManager.stop();
+    }
     final lbGroups = PolicyGroups.loadSync()
         .groups
         .where(PolicyGroups.isLoadBalance)
@@ -1552,6 +1661,11 @@ class VPNService {
         experimental["clash_api"] = clashapi;
         experimental["cache_file"] = cachefile;
 
+        if (testOnlyServiceStart) {
+          inbounds = inbounds
+              .where((inbound) => inbound["type"] != "tun")
+              .toList();
+        }
         for (var inbound in inbounds) {
           if (inbound["type"] == "tun") {
             inbound["interface_name"] =

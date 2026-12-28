@@ -438,6 +438,63 @@ class V2RayTxtUtils {
             ));
           }
           continue;
+        } else if (scheme == "tsubasa") {
+          // karing-v2: tsubasa://密码@服务器:端口?obfs=tls&ip=10.9.0.2/24#备注
+          // （aa 2026-12-25，官方链接格式，二次改写解析）
+          // karing-v2 (aa 2026-12-28 全面排查)：没密码/没端口的
+          // 链接以前也建节点、端口静默填 15300，启动必失败还看不
+          // 出原因；现在直接报解析失败。密码/备注含裸 % 时解码
+          // 失败回退原文，不整节点丢掉。
+          String safeDecode(String v) {
+            try {
+              return Uri.decodeComponent(v);
+            } catch (_) {
+              return v;
+            }
+          }
+
+          if (uri == null ||
+              uri.host.isEmpty ||
+              uri.userInfo.isEmpty ||
+              uri.port == 0) {
+            eu.unsupports.add(TransUnsupport(
+              context: proxy.toString(),
+              message: "tsubasa 链接解析失败（需带密码和端口）",
+            ));
+            continue;
+          }
+          result.handled = true;
+          var name = uri.fragment.isNotEmpty
+              ? safeDecode(uri.fragment).trim()
+              : uri.host;
+          ProxyConfig conf = ProxyConfig();
+          conf.fromJson({
+            "type": "tsubasa",
+            "tag": tagGen.gen(name),
+            "server": safeDecode(uri.host),
+            "server_port": uri.port,
+            "password": safeDecode(uri.userInfo),
+            "obfs": uri.queryParameters["obfs"] ?? "",
+            "look": uri.queryParameters["look"] ?? "",
+            "sni": uri.queryParameters["sni"] ??
+                uri.queryParameters["look-name"] ??
+                "",
+            "tun_addr": uri.queryParameters["ip"] ?? "",
+            // karing-v2 (aa 2026-12-27): 速度参数别再丢——传输/
+            // FEC/CC/streams/端口跳跃/多通道/hello 全部存下，
+            // 生成 yamabiko.toml 时写回核心（见 TsubasaCoreManager）。
+            "transport": uri.queryParameters["transport"] ??
+                uri.queryParameters["x-transport"] ??
+                "",
+            "fec": uri.queryParameters["fec"] ?? "",
+            "cc": uri.queryParameters["cc"] ?? "",
+            "streams": uri.queryParameters["streams"] ?? "",
+            "hop": uri.queryParameters["hop"] ?? "",
+            "paths": uri.queryParameters["paths"] ?? "",
+            "hello": uri.queryParameters["hello"] ?? "",
+            "groupid": proxyItem.groupid,
+          });
+          proxyItem.servers.add(conf);
         } else {
           var parser = parsers[scheme];
           if (parser == null) {

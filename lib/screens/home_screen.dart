@@ -48,6 +48,7 @@ import 'package:kav2/app/utils/routing_scheme_utils.dart';
 import 'package:kav2/app/utils/singbox_config_builder.dart';
 import 'package:kav2/app/utils/stacktrace_utils.dart';
 import 'package:kav2/app/utils/system_scheme_utils.dart';
+import 'package:kav2/app/utils/tsubasa_core_manager.dart';
 import 'package:kav2/app/utils/url_launcher_utils.dart';
 import 'package:kav2/app/utils/vpn_action_handler.dart';
 import 'package:kav2/i18n/strings.g.dart';
@@ -74,7 +75,6 @@ import 'package:kav2/screens/themes.dart';
 import 'package:kav2/screens/webview_helper.dart';
 import 'package:kav2/screens/widgets/framework.dart';
 import 'package:kav2/screens/widgets/num.dart';
-import 'package:kav2/screens/widgets/rotation.dart';
 import 'package:kav2/screens/widgets/sheet.dart';
 import 'package:path/path.dart' as path;
 import 'package:permission_handler/permission_handler.dart';
@@ -722,11 +722,58 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
 
   Future<void> _updateConnections() async {
     String connections = await FlutterVpnService.clashiApiConnections(true);
+    // karing-v2 (aa 2026-12-27): a failed snapshot returns '' and
+    // used to be parsed as all-zero totals, flashing proxy 0 B/s
+    // and resetting the diff baseline while traffic flowed.
+    // Keep the last real display instead.
+    if (connections.isEmpty) {
+      return;
+    }
     Connections con = Connections();
     try {
       var obj = jsonDecode(connections);
       con.fromJson(obj, true);
     } catch (err) {}
+    // karing-v2: tsubasa 原生 TUN 流量不经 sing-box，底部/右侧改读
+    // 虚拟网卡计数（aa 2026-12-26）。
+    if (TsubasaCoreManager.isRunning) {
+      final counters = await TsubasaCoreManager.trafficCounters();
+      if (counters != null) {
+        final (up, down, nicName) = counters;
+        con.uploadTotal = up;
+        con.downloadTotal = down;
+        con.uploadTotalDirect = 0;
+        con.downloadTotalDirect = 0;
+        con.connectionsInCount = 1;
+        final item = ConnectionIn()
+          ..id = "tsubasa-tunnel"
+          ..upload = up
+          ..download = down
+          ..rule = "tsubasa规则"
+          ..chains = ["tsubasa"];
+        item.metadata.host = "tsubasa 隧道";
+        item.metadata.destinationPort = "";
+        item.metadata.processPath = nicName;
+        item.metadata.protocol = "tun";
+        con.connectionsIn = [item];
+      }
+    } else if (_currentServer.type == "tsubasa" &&
+        _state == FlutterVpnServiceState.connected &&
+        !Biz.isTestOnlyServiceStart &&
+        TsubasaCoreManager.lastExitInfo.isNotEmpty) {
+      // karing-v2 (aa 2026-12-27): service green but native tunnel
+      // dead used to show a bare "暂无连接" with no reason. Show
+      // why the tunnel exited so a screenshot is diagnostic.
+      final item = ConnectionIn()
+        ..id = "tsubasa-tunnel-dead"
+        ..rule = "tsubasa 隧道未运行"
+        ..rulePayload = TsubasaCoreManager.lastExitInfo
+        ..chains = ["tsubasa"];
+      item.metadata.host = "tsubasa 隧道未运行";
+      item.metadata.destinationPort = "";
+      item.metadata.protocol = "tun";
+      con.connectionsIn = [item];
+    }
     _connectionsNotifier.value = con.connectionsIn;
     if (con.startTime != null) {
       final startDurationNotify = DateTime.now()
@@ -1108,15 +1155,11 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
         }
       }
     }
-    if (PlatformUtils.isPC()) {
-      if (SettingManager.getConfig().autoConnectAfterLaunch) {
-        var state = await VPNService.getState();
-        if (state == FlutterVpnServiceState.invalid ||
-            state == FlutterVpnServiceState.disconnected) {
-          await start("launch");
-        }
-      }
-    } else if (Platform.isAndroid) {
+    // karing-v2 (aa 2026-12-26): opening KAV2 must not take over
+    // traffic from other proxy apps; no auto-connect on launch
+    // even if autoConnectAfterLaunch was saved on. Only the user
+    // starting a node captures traffic.
+    if (Platform.isAndroid) {
       String? command = await MainChannel.call("getCommand", {});
       if (command == "connect") {
         ReturnResultError? err = await start("launch");
@@ -1960,6 +2003,16 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
     // 节点才连接）。测延迟中途双击，清掉 test-only 标记，测完不再
     // 断开服务。
     Biz.isTestOnlyServiceStart = false;
+    // karing-v2: 选 tsubasa 节点自动切 tsubasa规则，选 sing-box 节点
+    // 自动切回上次 ka/v2 并恢复可选（aa 2026-12-26）。
+    final ruleSets = SettingManager.getConfig().ruleSets;
+    if (server.type == "tsubasa") {
+      ruleSets.applyTsubasaRouting();
+    } else {
+      ruleSets.restoreNonTsubasaRouting();
+    }
+    SettingManager.setDirty(true);
+    SettingManager.save();
     if (!_currentServer.isSame(server) || ServerManager.getDirty()) {
       _currentServer = server;
       // karing-v2：换了当前节点后表格跟随新节点所在分组。
@@ -1983,23 +2036,43 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
       // 电脑代理一开就变成全局上网了。系统代理只由“连接后自动设置
       // 系统代理”开关（start()/restart() 里按开关决定）或顶栏代理
       // 开关手动控制，双击不绕过开关直接开）。
-      if (_state == FlutterVpnServiceState.connected) {
-        SettingManager.getConfig().proxy.proxySwitchOn = true;
-        SettingManager.save();
-        await setServerAndReload("ServerTableCard");
-      } else if (_state == FlutterVpnServiceState.disconnected ||
-          _state == FlutterVpnServiceState.invalid) {
-        await start("ServerTableCard");
-      } else {
-        // 连接/断开进行中：节点已换，先提示用户稍候，不静默丢单。
-        await DialogUtils.showAlertDialog(context, "正在连接/断开中，请稍候再试");
+      // karing-v2 (aa 2026-12-27): same instant shield feedback on
+      // double-click start as on the shield tap.
+      if (mounted) {
+        setState(() {
+          _working = true;
+        });
+      }
+      try {
+        if (_state == FlutterVpnServiceState.connected) {
+          SettingManager.getConfig().proxy.proxySwitchOn = true;
+          SettingManager.save();
+          await setServerAndReload("ServerTableCard");
+        } else if (_state == FlutterVpnServiceState.disconnected ||
+            _state == FlutterVpnServiceState.invalid) {
+          await start("ServerTableCard");
+        } else {
+          // 连接/断开进行中：节点已换，先提示用户稍候，不静默丢单。
+          await DialogUtils.showAlertDialog(context, "正在连接/断开中，请稍候再试");
+        }
+      } finally {
+        _working = false;
       }
     } else {
       _currentServer = server;
       // karing-v2：双击已是当前的节点、未连接时同样启动代理。
       if (_state == FlutterVpnServiceState.disconnected ||
           _state == FlutterVpnServiceState.invalid) {
-        await start("ServerTableCard");
+        if (mounted) {
+          setState(() {
+            _working = true;
+          });
+        }
+        try {
+          await start("ServerTableCard");
+        } finally {
+          _working = false;
+        }
       } else if (_state != FlutterVpnServiceState.connected) {
         await DialogUtils.showAlertDialog(context, "正在连接/断开中，请稍候再试");
       }
@@ -2048,12 +2121,25 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
   // icon in the function bar.
   Future<ReturnResultError?> onTapToggle(String from) async {
     bool started = await VPNService.getStarted();
+    // karing-v2 (aa 2026-12-27): shield click is user intent to
+    // connect. If the service is only running for a latency test,
+    // do not stop it and do not leave the test-only flag on (that
+    // skipped launching the tsubasa native tunnel while sing-box
+    // showed green with no traffic): clear the flag and reload as
+    // a real start so the tunnel/system proxy are set up.
+    if (started && Biz.isTestOnlyServiceStart) {
+      Biz.isTestOnlyServiceStart = false;
+      SettingManager.getConfig().proxy.proxySwitchOn = true;
+      SettingManager.save();
+      return await setServerAndReload(from);
+    }
     if (started) {
       SettingManager.getConfig().proxy.proxySwitchOn = false;
       SettingManager.save();
       await stop();
       return null;
     } else {
+      Biz.isTestOnlyServiceStart = false;
       return await start(from);
     }
   }
@@ -2723,7 +2809,10 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
       // karing-v2: label shows selected rule type + scheme
       // (aa 2026-12-13), e.g. v2 / V4-绕过大陆.
       final ruleSetsLabel = SettingManager.getConfig().ruleSets;
-      final modeLabel = ruleSetsLabel.enableV2rayRouting
+      final modeLabel = _currentServer.type == "tsubasa" &&
+              ruleSetsLabel.enableTsubasaRouting
+          ? "tsubasa · 隧道分流"
+          : ruleSetsLabel.lastNonTsubasaV2
           ? "v2 · ${V2rayRoutingSchemes.loadSync().currentScheme.name}"
           : (SettingManager.getConfig().proxyMode ==
                     SettingConfig.proxyModeGlobal
@@ -2819,7 +2908,9 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
           onSelected: (value) {
             // karing-v2：切换分流规则弹选择面板自己选，不自动帮选好
             // （aa 2026-12-23）。点具体方案才切换，点标题不切换。
-            if (value == "ka") {
+            if (value == "tsubasa") {
+              _setTsubasaRule();
+            } else if (value == "ka") {
               _setRuleType(false);
             } else if (value == "ka-global") {
               _setRuleType(false, mode: Mode.global);
@@ -2833,25 +2924,32 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
             final isGlobal =
                 SettingManager.getConfig().proxyMode ==
                 SettingConfig.proxyModeGlobal;
+            // karing-v2: only the rule in use is green+checked,
+            // others black (aa 2026-12-26); switches all stay on.
+            final activeTsubasa =
+                _currentServer.type == "tsubasa" &&
+                ruleSets.enableTsubasaRouting;
+            final activeV2 = !activeTsubasa && ruleSets.lastNonTsubasaV2;
+            final activeKa = !activeTsubasa && !activeV2;
             return [
               // karing-v2：分流选中谁谁变绿色，未选正常色不灰
               // （aa 2026-12-23）。标题行不再 enabled:false（那会
               // 变灰），点标题不切换、只关面板。
               PopupMenuItem(
                 child: Text(
-                  "v2规则${ruleSets.enableV2rayRouting ? " ✓" : ""}",
-                  style: ruleSets.enableV2rayRouting
+                  "v2规则${activeV2 ? " ✓" : ""}",
+                  style: activeV2
                       ? const TextStyle(color: ThemeDefine.kColorGreenBright)
                       : null,
                 ),
               ),
               for (final scheme in schemes.schemes)
                 PopupMenuItem(
-                  value: "scheme:${scheme.id}",
+                    value: "scheme:${scheme.id}",
                   child: Text(
-                    "${scheme.name}${ruleSets.enableV2rayRouting && scheme.id == schemes.currentScheme.id ? " ✓" : ""}",
+                    "${scheme.name}${activeV2 && scheme.id == schemes.currentScheme.id ? " ✓" : ""}",
                     style:
-                        ruleSets.enableV2rayRouting &&
+                        activeV2 &&
                             scheme.id == schemes.currentScheme.id
                         ? const TextStyle(
                             color: ThemeDefine.kColorGreenBright,
@@ -2862,8 +2960,8 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
               const PopupMenuDivider(),
               PopupMenuItem(
                 child: Text(
-                  "ka规则${ruleSets.enableKaringDiversion ? " ✓" : ""}",
-                  style: ruleSets.enableKaringDiversion
+                  "ka规则${activeKa ? " ✓" : ""}",
+                  style: activeKa
                       ? const TextStyle(color: ThemeDefine.kColorGreenBright)
                       : null,
                 ),
@@ -2871,8 +2969,8 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
               PopupMenuItem(
                 value: "ka",
                 child: Text(
-                  "预设分组分流${ruleSets.enableKaringDiversion && !isGlobal ? " ✓" : ""}",
-                  style: ruleSets.enableKaringDiversion && !isGlobal
+                  "预设分组分流${activeKa && !isGlobal ? " ✓" : ""}",
+                  style: activeKa && !isGlobal
                       ? const TextStyle(color: ThemeDefine.kColorGreenBright)
                       : null,
                 ),
@@ -2880,8 +2978,18 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
               PopupMenuItem(
                 value: "ka-global",
                 child: Text(
-                  "全局代理${ruleSets.enableKaringDiversion && isGlobal ? " ✓" : ""}",
-                  style: ruleSets.enableKaringDiversion && isGlobal
+                  "全局代理${activeKa && isGlobal ? " ✓" : ""}",
+                  style: activeKa && isGlobal
+                      ? const TextStyle(color: ThemeDefine.kColorGreenBright)
+                      : null,
+                ),
+              ),
+              const PopupMenuDivider(),
+              PopupMenuItem(
+                value: "tsubasa",
+                child: Text(
+                  "tsubasa规则${activeTsubasa ? " ✓" : ""}",
+                  style: activeTsubasa
                       ? const TextStyle(color: ThemeDefine.kColorGreenBright)
                       : null,
                 ),
@@ -3088,6 +3196,9 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
       },
       onPasteServersToGroup: (gid) {
         _tableKey.currentState?.pasteServersToGroup(gid);
+      },
+      onImportTextToGroup: (gid, text) {
+        _tableKey.currentState?.importTextToGroup(text, gid);
       },
     );
   }
@@ -3401,25 +3512,26 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
                     onPressed: working
                         ? null
                         : () async {
-                            _working = true;
+                            // karing-v2 (aa 2026-12-27): feedback
+                            // the instant the shield is tapped.
+                            // _working was set without setState, so
+                            // nothing repainted until the whole
+                            // start finished seconds later.
+                            setState(() {
+                              _working = true;
+                            });
                             await onTapToggle("switch");
-                            _working = false;
-                            setState(() {});
+                            if (mounted) {
+                              setState(() {
+                                _working = false;
+                              });
+                            }
                           },
-                    icon: working
-                        ? RepaintBoundary(
-                            child: Rotation(
-                              child: Icon(
-                                CupertinoIcons.checkmark_shield,
-                                size: shieldSize,
-                                color: Colors.red,
-                              ),
-                            ),
-                          )
-                        : _ShieldIcon(
-                            connected: connected,
-                            size: shieldSize,
-                          ),
+                    icon: _ShieldIcon(
+                      connected: connected,
+                      working: working,
+                      size: shieldSize,
+                    ),
                   ),
                 ),
               ),
@@ -3523,10 +3635,21 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
 
   // karing-v2: switch v2/ka rule type from mode menu, synced with
   // diversion settings; restart service so it takes effect at once.
+  Future<void> _setTsubasaRule() async {
+    final ruleSets = SettingManager.getConfig().ruleSets;
+    ruleSets.applyTsubasaRouting();
+    SettingManager.setDirty(true);
+    SettingManager.save();
+    setState(() {});
+    if (await VPNService.getStarted()) {
+      await stop();
+      await start("switch", syncProxy: false);
+    }
+  }
+
   Future<void> _setRuleType(bool v2, {Mode mode = Mode.rule}) async {
     final ruleSets = SettingManager.getConfig().ruleSets;
-    ruleSets.enableV2rayRouting = v2;
-    ruleSets.enableKaringDiversion = !v2;
+    ruleSets.applyNonTsubasaRouting(v2);
     SettingManager.setDirty(true);
     SettingManager.save();
     await _setOutboundMode(mode);
@@ -4125,9 +4248,16 @@ class _BrandIconState extends State<_BrandIcon>
 /// is connected, so it is clear at a glance that the node is on and
 /// usable; red x shield when off.
 class _ShieldIcon extends StatefulWidget {
-  const _ShieldIcon({required this.connected, required this.size});
+  const _ShieldIcon({
+    required this.connected,
+    required this.size,
+    this.working = false,
+  });
 
   final bool connected;
+  // karing-v2 (aa 2026-12-27): starting/stopping. Only the outer
+  // dashed ring rotates from the tap; the shield icon stays still.
+  final bool working;
   final double size;
 
   @override
@@ -4141,10 +4271,12 @@ class _ShieldIconState extends State<_ShieldIcon>
     vsync: this,
   );
 
+  bool get _spinning => widget.connected || widget.working;
+
   @override
   void initState() {
     super.initState();
-    if (widget.connected) {
+    if (_spinning) {
       _controller.repeat();
     }
   }
@@ -4152,9 +4284,9 @@ class _ShieldIconState extends State<_ShieldIcon>
   @override
   void didUpdateWidget(_ShieldIcon oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.connected && !_controller.isAnimating) {
+    if (_spinning && !_controller.isAnimating) {
       _controller.repeat();
-    } else if (!widget.connected && _controller.isAnimating) {
+    } else if (!_spinning && _controller.isAnimating) {
       _controller.reset();
     }
   }
@@ -4167,13 +4299,18 @@ class _ShieldIconState extends State<_ShieldIcon>
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.connected) {
+    if (!widget.connected && !widget.working) {
       return Icon(
         CupertinoIcons.xmark_shield,
         size: widget.size,
         color: Colors.red,
       );
     }
+    final shield = Icon(
+      CupertinoIcons.checkmark_shield,
+      size: widget.size,
+      color: Colors.green,
+    );
     return SizedBox(
       width: widget.size + 10,
       height: widget.size + 10,
@@ -4188,11 +4325,10 @@ class _ShieldIconState extends State<_ShieldIcon>
               painter: _DashedRingPainter(),
             ),
           ),
-          Icon(
-            CupertinoIcons.checkmark_shield,
-            size: widget.size,
-            color: Colors.green,
-          ),
+          // aa 2026-12-27: only the outer dashed ring rotates,
+          // during connecting and while connected; the shield
+          // icon inside never rotates.
+          shield,
         ],
       ),
     );

@@ -1604,7 +1604,7 @@ class SingboxConfigBuilder {
     // 某个节点健康检查失败自动切到其他健康节点（不严格按排的顺序）。
     // 复测间隔与主自动选择组同一套（自动选择关着时写 "-1s"，
     // 即不自动复测）；不在出站列表里的节点不编入。
-    if (setting.ruleSets.enableV2rayRouting) {
+    if (setting.ruleSets.enableV2rayRouting && setting.ruleSets.lastNonTsubasaV2) {
       var v2raySchemes = V2rayRoutingSchemes.loadSync();
       var v2rayScheme = v2raySchemes.currentScheme;
       for (int i = 0; i < v2rayScheme.rules.length; ++i) {
@@ -1926,7 +1926,7 @@ class SingboxConfigBuilder {
       // 同一套路；没有数据的那条规则集不编入，条件被掏空的规则整条
       // 跳过）；端口范围编 port_range；network / inbound 照抄；
       // domain 栏里的 "domain:" 前缀去掉再编（sing-box 只要裸域名）。
-      if (setting.ruleSets.enableV2rayRouting) {
+      if (setting.ruleSets.enableV2rayRouting && setting.ruleSets.lastNonTsubasaV2) {
         var schemes = V2rayRoutingSchemes.loadSync();
         var scheme = schemes.currentScheme;
         for (int ruleIndex = 0;
@@ -2195,7 +2195,7 @@ class SingboxConfigBuilder {
         if (isIspGroup) {
           return !setting.ruleSets.disableISPDiversionGroup;
         }
-        return setting.ruleSets.enableKaringDiversion;
+        return setting.ruleSets.enableKaringDiversion && !setting.ruleSets.lastNonTsubasaV2;
       }).toList();
       for (var item in diversionGroupsToApply) {
         DiversionRulesGroup rg = item.item1;
@@ -2706,6 +2706,42 @@ class SingboxConfigBuilder {
       });
     }
 
+    // karing-v2 (aa 2026-12-27): 当前节点是 tsubasa（sing-box 里
+    // 是指向本地 yamabiko SOCKS 10820 的 socks 出站）时，代理
+    // DNS 固定走隧道：服务器固定为 DoH 1.1.1.1/8.8.8.8（与
+    // yamabiko.toml 的 dns 同值），detour 固定指当前出站，不受
+    // 用户 DNS 设置与 proxyResolveMode=direct 影响。SOCKS 串联
+    // 下分流在 sing-box 做、域名可能在 yamabiko 侧解析，两边
+    // DNS 不一致会分流错位（国内绕远路/国外直连打不开），固定
+    // 同一组 DNS 且都经隧道解析才一致。直连 DNS（国内域名）
+    // 不动，仍走本地/223.5.5.5。
+    bool currentIsTsubasaSocks = outbounds.any((o) =>
+        o is Map &&
+        o["tag"] == tagCurrent &&
+        o["type"] == "socks" &&
+        o["server"] == "127.0.0.1" &&
+        o["server_port"] == 10820);
+    if (currentIsTsubasaSocks &&
+        route.final_ != kOutboundTagDirect &&
+        route.final_ != kOutboundTagBlock) {
+      dnsOptions.servers.removeWhere((s) =>
+          s.tag == kDnsTagProxy || s.tag.startsWith("$kDnsTagProxy-"));
+      const fixedProxyDns = [
+        "https://1.1.1.1/dns-query",
+        "https://8.8.8.8/dns-query",
+      ];
+      for (var i = 0; i < fixedProxyDns.length; i++) {
+        final entry = SingboxDNSServerOptions.parseAddress(
+          fixedProxyDns[i],
+          tag: i == 0 ? kDnsTagProxy : "$kDnsTagProxy-${i + 1}",
+          detour: tagCurrent,
+        );
+        if (entry != null) {
+          dnsOptions.servers.add(entry);
+        }
+      }
+    }
+
     // 代理 DNS 服务器的 detour：按最终出站定（dns() 里设的 WARP detour
     // 会被这里覆盖，与原来行为一致）。
     // 注意：每组地址会展开成多个条目（第一条保留原 tag，其余加 -2/-3 后缀），
@@ -2717,12 +2753,19 @@ class SingboxConfigBuilder {
         // 走直连时不写 detour（默认直连拨号，行为一致），走代理时才写 tagCurrent。
         // 注：tagCurrent 为 direct_out 的情况（无节点时）已被上一分支
         // route.final_ == direct_out 拦住，不会进 else 分支。
+        // tsubasa 当前节点在 sing-box 里是指向 yamabiko 的 socks
+        // 出站（2026-12-27 改架构，不再是占位空 direct），detour
+        // 指它就是 DNS 经隧道解析，固定如此（见上 currentIsTsubasaSocks）。
+        bool currentIsEmptyDirect = outbounds.any((o) =>
+            o is Map && o["tag"] == tagCurrent && o["type"] == "direct");
         if (route.final_ == kOutboundTagDirect ||
-            route.final_ == kOutboundTagBlock) {
+            route.final_ == kOutboundTagBlock ||
+            currentIsEmptyDirect) {
           server.detour = null;
         } else {
           server.detour = setting.dns.proxyResolveMode ==
-                  SettingConfigItemDNSProxyResolveMode.direct
+                      SettingConfigItemDNSProxyResolveMode.direct &&
+                  !currentIsTsubasaSocks
               ? null
               : tagCurrent;
         }
@@ -2889,6 +2932,21 @@ class SingboxConfigBuilder {
   static dynamic buildOutbound(ProxyConfig config) {
     if (!canBuildOutbound(config)) {
       return null;
+    }
+    // karing-v2 (aa 2026-12-27): tsubasa 改走本地 SOCKS 通道。
+    // 原生 adapter/TUN 模式需要管理员权限建网卡、抢默认路由，
+    // 与 sing-box TUN/系统代理互相截流，真机反复出现显示已连接
+    // 但无流量无网络。yamabiko 的 socks-listen 模式不需管理员、
+    // 不建网卡，测延迟已实测经它真往返通；sing-box 把该走节点
+    // 的流量转给它，国内直连/国外进隧道仍由 ka/v2 分流规则定。
+    if (config.type == "tsubasa") {
+      return {
+        "type": "socks",
+        "tag": config.tag,
+        "server": "127.0.0.1",
+        "server_port": 10820,
+        "version": "5",
+      };
     }
     //singbox导入的,老的数据可能存在raw里的tag和config里的tag没有同步的情况,这里订正一下
     if (config.raw["tag"] != config.tag) {
