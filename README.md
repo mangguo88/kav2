@@ -2,11 +2,11 @@
 
 # KA-V2
 
-sing-box、tsubasa隧道节点 图形用户界面。
+基于 Flutter 的 sing-box 图形用户界面，基于 karing / v2ray 代理软件二次开发。
 
-- 兼容 Clash、V2ray / V2fly、Sing-box、Shadowsocks、Sub、tsubasa隧道节点。
+- 兼容 Clash、V2ray / V2fly、Sing-box、Shadowsocks、Sub、GitHub 订阅
 - 完全支持 Clash 配置，部分支持 Clash.Meta 配置
-- 三套路由规则（v2 规则 / ka 规则 / tsubasa规则），任意设置、随意切换使用。
+- 两套路由规则（v2 规则 / ka 规则），任意设置、随意切换使用
 - 支持创建多种协议节点：VMess、VLESS、Shadowsocks、SOCKS、HTTP、Trojan、Hysteria2、TUIC、WireGuard、Anytls、Naive
 - 支持创建节点功能
 - 支持对节点进行编辑功能
@@ -62,7 +62,7 @@ sing-box、tsubasa隧道节点 图形用户界面。
 
 ![分流规则配置](./README_assets/img/kav2-diversion.png)
 
-三套路由规则：v2 规则（使用V2ray规则模式）和 ka 规则（使用karing的规则模式），tsubasa隧道协议规则，开谁用谁，随意切换。生效规则预览放在最前，一眼看清当前实际生效的规则。私有网络直连、禁用 [VPN 服务商（机场）] 分流规则是独立开关，始终生效。
+两套路由规则：v2 规则（使用V2ray规则模式）和 ka 规则（ka 规则模式），开谁用谁，随意切换。生效规则预览放在最前，一眼看清当前实际生效的规则。私有网络直连、禁用 [VPN 服务商（机场）] 分流规则是独立开关，始终生效。分流规则只在规则 / 绕过大陆模式下生效。
 
 ### v2 路由方案
 
@@ -98,11 +98,8 @@ ka 规则是自定义分流组：苹果服务、Google Play、Google、哔哩哔
 
 tsubasa 是一种自建隧道协议，特点是多端口、多路径并行传输，配合 FEC 前向纠错补包，在丢包线路上也能保持速度。KAV2 已支持导入和使用 tsubasa 节点。
 
-![PixPin_2026-12-28_09-53-49.png](https://tuchuang.151819.xyz/file/1798422899877_PixPin_2026-12-28_09-53-49.png)
-
 搭建、使用地址：
 https://github.com/mangguo88/singbox-tools
-
 https://singbox.lele88.pp.ua/
 
 **在 KAV2 里使用：**
@@ -137,9 +134,10 @@ https://singbox.lele88.pp.ua/
 
 **支持切换内核吗？**
 
-目前 KAV2 是 sing-box、xray、yamabiko 内核集成，支持切换内核。Clash 订阅会自动转换后使用，绝大多数节点都能正常跑；只有 Xray 独有的 Finalmask、KCP 等写法目前只能保存、不能生效。v2rayN 是把 v2fly、Xray、sing_box 三个内核都打包了，所以能按协议切换。
+目前 KAV2 是单 sing-box 内核，暂时不支持切换内核。Clash 订阅会自动转换后使用，绝大多数节点都能正常跑；只有 Xray 独有的 Finalmask、KCP 等写法目前只能保存、不能生效。v2rayN 是把 v2fly、Xray、sing_box 三个内核都打包了，所以能按协议切换。KAV2 后续如果加多内核，会优先考虑 Xray，v2fly 已基本被 Xray 替代，不计划加。
+
 ## 来源与许可证
 
-本项目基于 [KaringX/karing](https://github.com/KaringX/karing)  [2dust/v2rayN](https://github.com/2dust/v2rayN)，https://github.com/AFK-in-RL/yamabiko 借鉴参考二次开发而来。代理核心为 [SagerNet/sing-box](https://github.com/SagerNet/sing-box)。遵循 GPL-3.0 许可证开源，保留原项目许可证与来源说明。
+本项目基于 [KaringX/karing](https://github.com/KaringX/karing) 二次开发，节点面板版式参考 [2dust/v2rayN](https://github.com/2dust/v2rayN)，代理核心为 [SagerNet/sing-box](https://github.com/SagerNet/sing-box)。遵循 GPL-3.0 许可证开源，保留原项目许可证与来源说明。
 
 本软件仅供学习交流使用，请遵守当地法律法规。
