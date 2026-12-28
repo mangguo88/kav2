@@ -100,9 +100,10 @@ tsubasa 是一种自建隧道协议，特点是多端口、多路径并行传输
 
 ![PixPin_2026-12-28_09-53-49.png](https://tuchuang.151819.xyz/file/1798422899877_PixPin_2026-12-28_09-53-49.png)
 
-搭建、使用地址：
+节点搭建项目：
 https://github.com/mangguo88/singbox-tools
 
+项目面板地址：
 https://singbox.lele88.pp.ua/
 
 **在 KAV2 里使用：**
