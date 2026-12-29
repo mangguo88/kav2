@@ -101,6 +101,23 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/vpn-service/android/libs"
           cp libbox.aar "$GITHUB_WORKSPACE/vpn-service/android/libs/libbox.aar"
           ls -la "$GITHUB_WORKSPACE/vpn-service/android/libs/"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Build yamabiko Android core (tsubasa, official v312.25)
+        run: |
+          # kav2 (aa 2026-12-29 scheme A): same official core as
+          # Windows, cross-compiled as libyamabiko.so in jniLibs
+          # and exec'd from nativeLibraryDir in socks-listen mode.
+          # CGO=1 with NDK clang so Go uses the Android resolver.
+          git clone --depth 1 --branch v312.25 https://github.com/AFK-in-RL/yamabiko.git /tmp/yamabiko
+          NDK_BIN="$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a" "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/armeabi-v7a"
+          cd /tmp/yamabiko
+          CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC="$NDK_BIN/aarch64-linux-android26-clang" go build -trimpath -buildmode=pie -ldflags="-s -w -X github.com/AFK-in-RL/tsubasa/version.Version=312.25" -o "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libyamabiko.so" ./cmd/yamabiko
+          CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 CC="$NDK_BIN/armv7a-linux-androideabi26-clang" go build -trimpath -buildmode=pie -ldflags="-s -w -X github.com/AFK-in-RL/tsubasa/version.Version=312.25" -o "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/armeabi-v7a/libyamabiko.so" ./cmd/yamabiko
+          ls -la "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a" "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/armeabi-v7a"
       - run: flutter pub get
       - name: Restore KAV2 signing keystore
         env:
@@ -118,6 +135,11 @@ jobs:
           name: kav2-android
           path: build/app/outputs/flutter-apk/app-release.apk
 
+  # kav2: 自动发布 Release（aa 2026-12-28 定，参考 ryty1/tsuxray 的
+  # Release 做法）。只在手动 Run workflow 且勾选 publish_release 时
+  # 发布，平时 push 只构建不发版，避免每次改代码都刷一个版本。
+  # 版本号与软件内一致：1.2.27.(3004 + run*10 + attempt-1)。
+  # 说明正文读仓库根目录 RELEASE_NOTES.md，资源清单与 SHA-256 自动附上。
   release:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_release
     needs: [analyze, build-windows, build-android]
