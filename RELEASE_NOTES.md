@@ -1,8 +1,10 @@
-KAV2 支持 Windows / Android。sing-box、Xray、yamabiko 三个核心集成，Windows 包解压即用；tsubasa 隧道节点第一期只支持 Windows，安卓可导入、编辑、复制节点。
+KAV2 支持 Windows / Android。sing-box、Xray、yamabiko 三个核心集成，Windows 包解压即用；tsubasa 隧道节点 Windows / Android 都能启动和测延迟。
 
 ## 更新内容
 
-- 新增 tsubasa 隧道节点（Windows）：导入 `tsubasa://` 链接自动切换到 tsubasa 规则，点盾牌启动，不需要管理员权限；国内直连、国外进隧道。
+- 点击测延迟立刻转圈、点盾牌立刻转动；Windows 启动不再串行跑多次 netstat，反应更快。
+
+- tsubasa 隧道节点 Windows / Android 同步：安卓内置 yamabiko 核心，测延迟和点盾牌启动与 Windows 一致；导入 `tsubasa://` 链接自动切换到 tsubasa 规则，点盾牌启动，不需要管理员权限；国内直连、国外进隧道。
 - 新增 tsubasa 专属分流规则配置：直连 / 进隧道 / 拦截三组自定义规则，每框带模板示例，生效规则预览可查看。专属没填时默认用上一次 ka/v2 规则并在左侧显示，填了默认用 tsubasa 规则，左侧面板都能改用其他规则。
 - 设置七项增加右侧感叹号说明，鼠标放上去弹出；右侧栏折叠符号始终在最右边展示。
 - tsubasa 节点可复制导出链接、编辑密码与参数；测延迟为经隧道的真往返，不抢其他代理软件流量。
@@ -22,7 +24,7 @@ KAV2 支持 Windows / Android。sing-box、Xray、yamabiko 三个核心集成，
 
 ## 验证状态
 
-- Windows tsubasa 节点已真机连通（2026-12-27，YouTube 可播放）；本版 tsubasa 专属规则配置、流量显示与速度优化待真机验证。
+- Windows tsubasa 节点已真机连通（2026-12-27，YouTube 可播放）；安卓 tsubasa 与本版反应速度待真机验证。
 - 核心：sing-box 1.14.0、Xray-core v26.11.9、yamabiko 312.25（tsubasa 隧道，PolyForm Noncommercial 非商业许可，与 310 服务端互通）。
 
 ## 说明
